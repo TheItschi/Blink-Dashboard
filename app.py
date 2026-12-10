@@ -1517,6 +1517,92 @@ async def api_cats_test(clip_id: int, sync: str = "", frames: int = 12):
     })
 
 
+@app.get("/api/cats/frames")
+async def api_cats_frames(clip_id: int, sync: str = "", frames: int = 9,
+                          schwelle: float = 0.10):
+    """
+    Gibt die untersuchten Bilder eines Clips als ein JPEG zurück – als
+    Raster, mit allen gefundenen Objekten beschriftet. Damit lässt sich
+    sehen, was die Erkennung sieht, statt es zu erraten.
+    """
+    if _cat_detector is None:
+        raise HTTPException(status_code=404, detail="Katzenerkennung ist abgeschaltet")
+    if _blink is None:
+        raise HTTPException(status_code=401)
+
+    v = next((x for x in _video_cache if x.get("_clip_id") == clip_id), None)
+    if v is None:
+        raise HTTPException(status_code=404, detail=f"Clip {clip_id} nicht im Cache")
+    sync_module = _blink.sync.get(sync or v.get("_sync_name", ""))
+    item = v.get("_item")
+    if sync_module is None or item is None:
+        raise HTTPException(status_code=404, detail="Clip nicht abrufbar")
+    data = await _fetch_clip_bytes(sync_module, item)
+    if not data:
+        raise HTTPException(status_code=502, detail="Clip konnte nicht geladen werden")
+
+    def _bauen() -> bytes:
+        import tempfile, cv2, numpy as np, math
+        # Interessante Klassen: Tiere und Menschen
+        klassen = {0: "Person", 14: "Vogel", 15: "KATZE", 16: "Hund",
+                   17: "Pferd", 20: "Schaf", 21: "Kuh"}
+        alt = _cat_detector.confidence
+        _cat_detector.confidence = schwelle
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+                f.write(data); tmp = f.name
+            cap = cv2.VideoCapture(tmp)
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            step = max(1, total // (frames + 1)) if total > 0 else 8
+            kacheln, i, n = [], 0, 0
+            while n < frames:
+                ok, fr = cap.read()
+                if not ok or fr is None:
+                    break
+                if i % step == 0:
+                    n += 1
+                    for cls, name in klassen.items():
+                        for conf, x1, y1, x2, y2 in _cat_detector.detect_in_image(
+                                fr, want_class=cls):
+                            farbe = (0, 220, 0) if cls == 15 else (0, 160, 255)
+                            cv2.rectangle(fr, (x1, y1), (x2, y2), farbe, 3)
+                            cv2.putText(fr, f"{name} {conf:.2f}", (x1, max(18, y1 - 8)),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, farbe, 2)
+                    # Bildnummer und Helligkeit einblenden: zeigt dunkle
+                    # oder leere Bilder auf den ersten Blick.
+                    hell = int(fr.mean())
+                    cv2.putText(fr, f"#{i}  Helligkeit {hell}", (10, fr.shape[0] - 12),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+                    kacheln.append(cv2.resize(fr, (480, 270)))
+                i += 1
+            cap.release()
+            if not kacheln:
+                return b""
+            spalten = 3
+            zeilen = math.ceil(len(kacheln) / spalten)
+            blatt = np.zeros((zeilen * 270, spalten * 480, 3), np.uint8)
+            for k, bild in enumerate(kacheln):
+                zy, zx = divmod(k, spalten)
+                blatt[zy * 270:(zy + 1) * 270, zx * 480:(zx + 1) * 480] = bild
+            ok, buf = cv2.imencode(".jpg", blatt, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            return buf.tobytes() if ok else b""
+        finally:
+            _cat_detector.confidence = alt
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+    async with _cat_lock:
+        jpg = await asyncio.to_thread(_bauen)
+    if not jpg:
+        raise HTTPException(status_code=502, detail="Kein Bild lesbar")
+    return Response(content=jpg, media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/cats/rescan")
 async def api_cats_rescan(alle: bool = False):
     """
