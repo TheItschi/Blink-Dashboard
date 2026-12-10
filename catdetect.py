@@ -10,6 +10,8 @@ dort über Neustarts erhalten.
 
 import asyncio
 import json
+import time
+import re
 import logging
 import os
 import urllib.request
@@ -421,12 +423,17 @@ class MotionDetector:
     im Bild mehrere hundert Pixel hoch, eine Katze wenige Dutzend.
     """
 
-    def __init__(self, min_flaeche: int = 1200, max_flaeche: int = 20000,
-                 max_hoehe: int = 170, min_bodenanteil: float = 0.45,
+    def __init__(self, min_flaeche: int = 250, max_flaeche: int = 20000,
+                 max_hoehe: int = 170, min_bodenanteil: float = 0.25,
                  min_frames: int = 3, schwelle: int = 25,
                  min_strecke: int = 45, min_fuellung: float = 0.40,
-                 max_unruhe: float = 0.12):
-        self.min_flaeche = min_flaeche    # darunter: Blätter, Reflexe, Rauschen
+                 max_unruhe: float = 0.12, min_regung: float = 5.0,
+                 max_buntanteil: float = 0.50,
+                 zonen: Optional[List[Tuple[int, int, int, int]]] = None):
+        # Darf klein bleiben, weil der Farbfilter unten das Gras abfängt:
+        # Eine laufende Katze zerfällt in der Maske in Teile, die einzeln
+        # unter einer hohen Schwelle verschwinden würden.
+        self.min_flaeche = min_flaeche
         self.max_flaeche = max_flaeche        # darüber: Mensch
         self.max_hoehe = max_hoehe            # darüber: Mensch
         # Nur der untere Bildteil ist Terrasse; darüber liegen Rasen,
@@ -446,13 +453,32 @@ class MotionDetector:
         # ganze Bild in Bewegung, nicht nur ein Fleck. Solche Bilder taugen
         # nicht zur Aussage und werden übersprungen.
         self.max_unruhe = max_unruhe
+        # Beide Katzen sind unbunt – grau, weiß, schwarz –, das Ziergras
+        # dagegen kräftig orange bis grün. Gemessen an echten Aufnahmen:
+        # Gras 0,77 bis 0,99 farbige Bildpunkte, Katzen 0,03 bis 0,28.
+        # Das trennt die häufigste Fehlerquelle ohne feste Maske und hält
+        # über den Jahresverlauf, weil welkes Gras ebenso farbig ist wie
+        # grünes. Bei Nacht ist das Bild durchgehend unbunt, dann greift
+        # das Merkmal nicht und wird übersprungen.
+        self.max_buntanteil = max_buntanteil
+        # Ein Gegenstand, der seit dem letzten Referenzbild verrückt wurde
+        # – ein Stuhl, ein Blumentopf –, weicht davon ab, ohne sich im Clip
+        # zu rühren. Ein Tier bewegt wenigstens Kopf oder Schwanz. Gemessen:
+        # Stuhl 1,97, Katze 12,60.
+        self.min_regung = min_regung
+        # Bereiche, in denen nicht gesucht wird: Ziergras, Sträucher, eine
+        # Straße am Bildrand. Eine waagerechte Grenze reicht dafür nicht –
+        # bei der rechten Kamera steht das Gras rechts, bei der linken oben.
+        # Rechtecke in Bildkoordinaten (x1, y1, x2, y2).
+        self.zonen = list(zonen or [])
 
     def analyze_video(self, video_bytes: bytes, max_frames: int = 40,
                       save_crops_to: Optional[Path] = None,
                       crop_prefix: str = "",
                       personen_pruefer: Optional["CatDetector"] = None,
                       personen_schwelle: float = 0.30,
-                      personen_min_hoehe: int = 110) -> Dict:
+                      personen_min_hoehe: int = 110,
+                      referenz: Optional["np.ndarray"] = None) -> Dict:
         """
         Untersucht einen Clip auf bewegte Tiere.
 
@@ -501,12 +527,26 @@ class MotionDetector:
             # Der Median über alle Bilder ist die ruhende Szene: Was sich
             # bewegt, ist in der Mehrzahl der Bilder nicht an dieser Stelle.
             ruhe = np.median(np.stack(grau), axis=0).astype(np.uint8)
+            # Ein Tier, das den ganzen Clip über still sitzt, steckt in
+            # diesem Median mit drin und hebt sich dann von ihm nicht ab –
+            # ausgerechnet der Fall einer Katze, die vor der Tür wartet.
+            # Ein über viele Clips gelerntes Bild der leeren Szene zeigt sie.
+
 
             kern = np.ones((3, 3), np.uint8)
             funde: List[Tuple] = []
             unruhig = 0
             for i, (g, bgr) in enumerate(zip(grau, bilder)):
-                diff = cv2.GaussianBlur(cv2.absdiff(g, ruhe), (5, 5), 0)
+                roh = cv2.absdiff(g, ruhe)
+                if referenz is not None and referenz.shape == g.shape:
+                    # Gegen das gelernte Bild der leeren Szene zusätzlich
+                    # prüfen, sonst bleibt ein still sitzendes Tier unsichtbar.
+                    # Strenger gewichtet, weil die Referenz älter ist und
+                    # Lichtwechsel sie unschärfer macht.
+                    gegen_referenz = cv2.absdiff(g, referenz)
+                    gegen_referenz[gegen_referenz < self.schwelle * 1.6] = 0
+                    roh = np.maximum(roh, gegen_referenz)
+                diff = cv2.GaussianBlur(roh, (5, 5), 0)
                 _, maske = cv2.threshold(diff, self.schwelle, 255, cv2.THRESH_BINARY)
                 maske = cv2.morphologyEx(maske, cv2.MORPH_OPEN, kern, iterations=1)
                 unruhe = float(maske.mean()) / 255.0
@@ -527,6 +567,10 @@ class MotionDetector:
                         continue
                     if (y + h) < H * self.min_bodenanteil:   # zu weit oben
                         continue
+                    mitte_x, mitte_y = x + w / 2, y + h / 2
+                    if any(zx1 <= mitte_x <= zx2 and zy1 <= mitte_y <= zy2
+                           for zx1, zy1, zx2, zy2 in self.zonen):
+                        continue                  # in einer Ausschlusszone
                     seitenverhaeltnis = w / max(1, h)
                     if not (0.4 <= seitenverhaeltnis <= 4.0):
                         continue
@@ -600,6 +644,55 @@ class MotionDetector:
                      if len({e[0] for e in g}) >= self.min_frames
                      and _am_stueck(g) >= self.min_frames
                      and _strecke(g) >= self.min_strecke]
+            if not echte:
+                return ergebnis
+
+            # Buntes aussortieren: Ziergras, Laub, Blumen
+            ist_farbbild = False
+            try:
+                probe = cv2.cvtColor(bilder[len(bilder) // 2], cv2.COLOR_BGR2HSV)
+                ist_farbbild = float(probe[:, :, 1].mean()) > 25
+            except Exception:
+                pass
+
+            if ist_farbbild and self.max_buntanteil < 1.0:
+                def _buntanteil(g) -> float:
+                    _, x, y, w, h, _, _ = max(g, key=lambda t: t[5])
+                    teil = cv2.cvtColor(bilder[max(g, key=lambda t: t[5])[0]]
+                                        [y:y + h, x:x + w], cv2.COLOR_BGR2HSV)
+                    return float((teil[:, :, 1] > 70).mean())
+
+                bunt_raus = []
+                for g in echte:
+                    try:
+                        if _buntanteil(g) <= self.max_buntanteil:
+                            bunt_raus.append(g)
+                    except Exception:
+                        bunt_raus.append(g)
+                if len(bunt_raus) != len(echte):
+                    ergebnis["bunt_verworfen"] = len(echte) - len(bunt_raus)
+                echte = bunt_raus
+                if not echte:
+                    return ergebnis
+
+            # Unbelebtes aussortieren: Was sich im Ausschnitt über den
+            # Clip nicht verändert, ist kein Tier.
+            def _regung(g) -> float:
+                _, x, y, w, h, _, _ = max(g, key=lambda t: t[5])
+                teil = np.stack([b[y:y + h, x:x + w].astype(np.float32)
+                                 for b in grau])
+                return float(teil.std(axis=0).mean())
+
+            lebendig = []
+            for g in echte:
+                try:
+                    if _regung(g) >= self.min_regung:
+                        lebendig.append(g)
+                except Exception:
+                    lebendig.append(g)      # im Zweifel behalten
+            if len(lebendig) != len(echte):
+                ergebnis["unbelebt_verworfen"] = len(echte) - len(lebendig)
+            echte = lebendig
             if not echte:
                 return ergebnis
 
@@ -684,3 +777,100 @@ class MotionDetector:
                 except OSError:
                     pass
         return ergebnis
+
+
+class SzenenSpeicher:
+    """
+    Pflegt je Kamera ein Bild der leeren Szene und die Ausschlusszonen.
+
+    Das Referenzbild entsteht aus dem Median vieler Clips: Was in der
+    Mehrzahl der Aufnahmen an derselben Stelle steht, gehört zur Szene.
+    Ein Tier taucht nur vereinzelt auf und fällt dabei heraus. Dadurch
+    wird auch ein Tier gefunden, das während eines ganzen Clips still
+    sitzt – aus dem Clip allein ließe es sich nicht herauslösen.
+    """
+
+    def __init__(self, ordner: Path, max_bilder: int = 12):
+        self.ordner = Path(ordner)
+        self.max_bilder = max_bilder
+        self.ordner.mkdir(parents=True, exist_ok=True)
+        self._zonen_datei = self.ordner / "zonen.json"
+
+    @staticmethod
+    def _schluessel(kamera: str) -> str:
+        return re.sub(r"\W+", "_", kamera or "kamera")
+
+    # ---- Ausschlusszonen -------------------------------------------------
+    def zonen(self, kamera: str) -> List[Tuple[int, int, int, int]]:
+        try:
+            if self._zonen_datei.exists():
+                daten = json.loads(self._zonen_datei.read_text(encoding="utf-8"))
+                return [tuple(z) for z in daten.get(kamera, [])]
+        except Exception as exc:
+            log.warning("Zonen nicht lesbar: %s", exc)
+        return []
+
+    def alle_zonen(self) -> Dict:
+        try:
+            if self._zonen_datei.exists():
+                return json.loads(self._zonen_datei.read_text(encoding="utf-8"))
+        except Exception as exc:
+            log.warning("Zonen nicht lesbar: %s", exc)
+        return {}
+
+    def zonen_setzen(self, kamera: str, zonen: List[List[int]]) -> None:
+        daten = self.alle_zonen()
+        daten[kamera] = [list(map(int, z)) for z in zonen]
+        self._zonen_datei.write_text(json.dumps(daten, indent=1), encoding="utf-8")
+        log.info("Zonen für '%s' gespeichert: %s", kamera, daten[kamera])
+
+    # ---- Referenzbild ----------------------------------------------------
+    def _referenz_datei(self, kamera: str) -> Path:
+        return self.ordner / f"ref_{self._schluessel(kamera)}.png"
+
+    def referenz(self, kamera: str):
+        try:
+            import cv2
+            p = self._referenz_datei(kamera)
+            if p.exists():
+                return cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+        except Exception as exc:
+            log.debug("Referenzbild nicht lesbar: %s", exc)
+        return None
+
+    def beitragen(self, kamera: str, graubild) -> None:
+        """
+        Nimmt ein Einzelbild in den Vorrat auf und bildet das Referenzbild neu.
+
+        Es wird der Median über die zuletzt gesammelten Bilder gebildet, nicht
+        der Mittelwert: Ein einzelnes Bild mit Tier verschiebt den Median nicht.
+
+        Beitragen dürfen nur Clips, in denen nichts gefunden wurde – sonst
+        wandert ein still sitzendes Tier in die Referenz und wird anschließend
+        in anderen Clips an seiner alten Stelle gemeldet. Genau das trat im
+        Test auf und ließ eine Auswertung richtig aussehen, die den falschen
+        Fleck gefunden hatte.
+        """
+        try:
+            import cv2
+            import numpy as np
+            vorrat = self.ordner / f"roh_{self._schluessel(kamera)}"
+            vorrat.mkdir(parents=True, exist_ok=True)
+            # Eindeutiger Name: Mehrere Bilder treffen in derselben
+            # Sekunde ein und würden sich sonst überschreiben.
+            name = f"{time.time():.6f}".replace(".", "_")
+            cv2.imwrite(str(vorrat / f"{name}.png"), graubild)
+            vorhandene = sorted(vorrat.glob("*.png"))
+            while len(vorhandene) > self.max_bilder:
+                vorhandene.pop(0).unlink(missing_ok=True)
+
+            bilder = []
+            for p in sorted(vorrat.glob("*.png"))[-self.max_bilder:]:
+                b = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+                if b is not None and (not bilder or b.shape == bilder[0].shape):
+                    bilder.append(b)
+            if len(bilder) >= 5:
+                ref = np.median(np.stack(bilder), axis=0).astype(np.uint8)
+                cv2.imwrite(str(self._referenz_datei(kamera)), ref)
+        except Exception as exc:
+            log.debug("Referenzbild nicht aktualisiert: %s", exc)

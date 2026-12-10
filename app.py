@@ -117,12 +117,12 @@ CAT_TILES          = os.environ.get("CAT_TILES", "3x2")
 # dieser Höhe kaum), "beides" meldet, wenn eines von beiden anschlägt.
 CAT_METHOD         = os.environ.get("CAT_METHOD", "bewegung").lower()
 # Grenzwerte der Bewegungsauswertung, je nach Kamerahöhe anzupassen
-MOT_MIN_FLAECHE    = int(os.environ.get("MOT_MIN_FLAECHE", "1200"))
+MOT_MIN_FLAECHE    = int(os.environ.get("MOT_MIN_FLAECHE", "250"))
 MOT_MAX_FLAECHE    = int(os.environ.get("MOT_MAX_FLAECHE", "20000"))
 MOT_MAX_HOEHE      = int(os.environ.get("MOT_MAX_HOEHE", "170"))
 MOT_MIN_STRECKE    = int(os.environ.get("MOT_MIN_STRECKE", "45"))
 MOT_SCHWELLE       = int(os.environ.get("MOT_SCHWELLE", "25"))
-MOT_MIN_BODEN      = float(os.environ.get("MOT_MIN_BODEN", "0.45"))
+MOT_MIN_BODEN      = float(os.environ.get("MOT_MIN_BODEN", "0.25"))
 # Menschen ausschließen: Eine Person erscheint in der Bewegungsmaske oft nur
 # teilweise und bleibt dann katzengroß übrig. Die Objekterkennung findet
 # Personen zuverlässig (an echten Clips 0,41 bis 0,93) und sortiert sie aus.
@@ -150,6 +150,7 @@ CROPS_DIR  = DATA_DIR / "cat_crops"
 
 _cat_detector = None
 _cat_motion   = None
+_cat_szenen   = None
 _cat_store    = None
 _cat_notifier = None
 _cat_lock     = asyncio.Lock()   # Auswertung serialisieren (CPU-gebunden)
@@ -157,19 +158,20 @@ _cat_lock     = asyncio.Lock()   # Auswertung serialisieren (CPU-gebunden)
 
 def _init_cat_detection() -> None:
     """Richtet Erkennung, Ergebnisspeicher und Domoticz-Meldung ein."""
-    global _cat_detector, _cat_motion, _cat_store, _cat_notifier
+    global _cat_detector, _cat_motion, _cat_store, _cat_notifier, _cat_szenen
     if not CAT_DETECTION:
         log.info("Katzenerkennung ist abgeschaltet (CAT_DETECTION=0).")
         return
     try:
         from catdetect import (CatDetector, DetectionStore, DomoticzNotifier,
-                               MotionDetector)
+                               MotionDetector, SzenenSpeicher)
         _cat_detector = CatDetector(MODELS_DIR, confidence=CAT_CONFIDENCE)
         _cat_motion   = MotionDetector(
             min_flaeche=MOT_MIN_FLAECHE, max_flaeche=MOT_MAX_FLAECHE,
             max_hoehe=MOT_MAX_HOEHE, min_bodenanteil=MOT_MIN_BODEN,
             min_strecke=MOT_MIN_STRECKE, schwelle=MOT_SCHWELLE,
         )
+        _cat_szenen   = SzenenSpeicher(DATA_DIR / "szene")
         _cat_store    = DetectionStore(DATA_DIR / "cat_detections.json")
         _cat_notifier = DomoticzNotifier(
             DOMOTICZ_URL, DOMOTICZ_CAT_IDX, DOMOTICZ_TEXT_IDX,
@@ -183,7 +185,8 @@ def _init_cat_detection() -> None:
         _cat_detector = None
 
 
-def _clip_untersuchen(data: bytes, crops_dir, prefix: str) -> Dict:
+def _clip_untersuchen(data: bytes, crops_dir, prefix: str,
+                      kamera: str = "") -> Dict:
     """
     Untersucht einen Clip nach dem eingestellten Verfahren.
 
@@ -192,9 +195,15 @@ def _clip_untersuchen(data: bytes, crops_dir, prefix: str) -> Dict:
     gemessen blieb sie unter 0,2, nachts bei null.
     """
     if CAT_METHOD in ("bewegung", "motion") and _cat_motion is not None:
-        return _cat_motion.analyze_video(
+        _cat_motion.zonen = (_cat_szenen.zonen(kamera)
+                             if _cat_szenen is not None else [])
+        referenz = _cat_szenen.referenz(kamera) if _cat_szenen is not None else None
+        r = _cat_motion.analyze_video(
             data, save_crops_to=crops_dir, crop_prefix=prefix,
-            personen_pruefer=_cat_detector if MOT_PERSONENFILTER else None)
+            personen_pruefer=_cat_detector if MOT_PERSONENFILTER else None,
+            referenz=referenz)
+        _referenz_pflegen(data, kamera, r)
+        return r
     if CAT_METHOD in ("beides", "both") and _cat_motion is not None:
         r = _cat_motion.analyze_video(
             data, save_crops_to=crops_dir, crop_prefix=prefix,
@@ -207,6 +216,41 @@ def _clip_untersuchen(data: bytes, crops_dir, prefix: str) -> Dict:
         return zweit
     return _cat_detector.analyze_video(data, CAT_FRAMES, crops_dir,
                                        prefix, CAT_TILES)
+
+
+def _referenz_pflegen(data: bytes, kamera: str, ergebnis: Dict) -> None:
+    """
+    Steuert ein paar Bilder zum Bild der leeren Szene bei – aber nur aus
+    einem Clip, in dem nichts gefunden wurde und der ruhig war.
+    """
+    if _cat_szenen is None or not kamera:
+        return
+    if ergebnis.get("cats") or ergebnis.get("error"):
+        return
+    if ergebnis.get("personen") or ergebnis.get("unruhige_bilder"):
+        return
+    try:
+        import tempfile, cv2
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+            f.write(data); tmp = f.name
+        try:
+            cap = cv2.VideoCapture(tmp)
+            i = 0
+            while i < 30:
+                ok, fr = cap.read()
+                if not ok:
+                    break
+                if i % 12 == 0:
+                    _cat_szenen.beitragen(kamera, cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY))
+                i += 1
+            cap.release()
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    except Exception as exc:
+        log.debug("Referenzbild nicht gepflegt: %s", exc)
 
 # ──────────────────────────────────────────────
 #  FastAPI-App
@@ -677,6 +721,7 @@ async def analyze_new_clips(max_clips: int = None) -> int:
                     _clip_untersuchen, data,
                     CROPS_DIR if CAT_SAVE_CROPS else None,
                     f"{camera.replace(' ', '_')}_{clip_id}",
+                    camera,
                 )
 
             result["camera"] = camera
