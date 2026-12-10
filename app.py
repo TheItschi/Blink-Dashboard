@@ -1434,7 +1434,8 @@ async def api_cats(limit: int = 20):
 
 
 @app.get("/api/cats/test")
-async def api_cats_test(clip_id: int, sync: str = "", frames: int = 12):
+async def api_cats_test(clip_id: Optional[int] = None, nr: int = 1,
+                        kamera: str = "", sync: str = "", frames: int = 12):
     """
     Untersucht einen einzelnen Clip und zeigt, was dabei passiert –
     inklusive mehrerer Schwellwerte. Zur Klärung, warum ein Clip mit
@@ -1445,9 +1446,7 @@ async def api_cats_test(clip_id: int, sync: str = "", frames: int = 12):
     if _blink is None:
         raise HTTPException(status_code=401)
 
-    v = next((x for x in _video_cache if x.get("_clip_id") == clip_id), None)
-    if v is None:
-        raise HTTPException(status_code=404, detail=f"Clip {clip_id} nicht im Cache")
+    v = _clip_waehlen(clip_id, nr, kamera)
 
     sync_module = _blink.sync.get(sync or v.get("_sync_name", ""))
     item = v.get("_item")
@@ -1517,8 +1516,37 @@ async def api_cats_test(clip_id: int, sync: str = "", frames: int = 12):
     })
 
 
+
+def _clip_waehlen(clip_id: Optional[int], nr: int, kamera: str):
+    """
+    Sucht den gemeinten Clip. Ohne clip_id den n-jüngsten (nr=1 = neuester),
+    wahlweise auf eine Kamera eingegrenzt. Manifest-IDs wechseln bei einem
+    Neustart, deshalb ist die Position der verlässlichere Zugriff.
+    """
+    if clip_id is not None:
+        v = next((x for x in _video_cache if x.get("_clip_id") == clip_id), None)
+        if v is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Clip {clip_id} nicht im Cache. Die IDs wechseln bei "
+                       f"einem Neustart – ohne clip_id wird der neueste Clip "
+                       f"genommen, mit nr=2 der zweitneueste.")
+        return v
+
+    kandidaten = [x for x in _video_cache
+                  if not kamera or kamera.lower() in (x.get("device_name") or "").lower()]
+    if not kandidaten:
+        raise HTTPException(status_code=404,
+                            detail=f"Keine Clips{' für ' + kamera if kamera else ''} im Cache")
+    if nr < 1 or nr > len(kandidaten):
+        raise HTTPException(status_code=404,
+                            detail=f"nr={nr} liegt außerhalb (1…{len(kandidaten)})")
+    return kandidaten[nr - 1]
+
+
 @app.get("/api/cats/frames")
-async def api_cats_frames(clip_id: int, sync: str = "", frames: int = 9,
+async def api_cats_frames(clip_id: Optional[int] = None, nr: int = 1,
+                          kamera: str = "", sync: str = "", frames: int = 9,
                           schwelle: float = 0.10):
     """
     Gibt die untersuchten Bilder eines Clips als ein JPEG zurück – als
@@ -1530,9 +1558,7 @@ async def api_cats_frames(clip_id: int, sync: str = "", frames: int = 9,
     if _blink is None:
         raise HTTPException(status_code=401)
 
-    v = next((x for x in _video_cache if x.get("_clip_id") == clip_id), None)
-    if v is None:
-        raise HTTPException(status_code=404, detail=f"Clip {clip_id} nicht im Cache")
+    v = _clip_waehlen(clip_id, nr, kamera)
     sync_module = _blink.sync.get(sync or v.get("_sync_name", ""))
     item = v.get("_item")
     if sync_module is None or item is None:
@@ -1599,8 +1625,11 @@ async def api_cats_frames(clip_id: int, sync: str = "", frames: int = 9,
         jpg = await asyncio.to_thread(_bauen)
     if not jpg:
         raise HTTPException(status_code=502, detail="Kein Bild lesbar")
-    return Response(content=jpg, media_type="image/jpeg",
-                    headers={"Cache-Control": "no-store"})
+    return Response(content=jpg, media_type="image/jpeg", headers={
+        "Cache-Control": "no-store",
+        "X-Clip": f"{v.get('device_name')} {v.get('_ts_display')} "
+                  f"id={v.get('_clip_id')}",
+    })
 
 
 @app.post("/api/cats/rescan")
