@@ -117,12 +117,17 @@ CAT_TILES          = os.environ.get("CAT_TILES", "3x2")
 # dieser Höhe kaum), "beides" meldet, wenn eines von beiden anschlägt.
 CAT_METHOD         = os.environ.get("CAT_METHOD", "bewegung").lower()
 # Grenzwerte der Bewegungsauswertung, je nach Kamerahöhe anzupassen
-MOT_MIN_FLAECHE    = int(os.environ.get("MOT_MIN_FLAECHE", "500"))
+MOT_MIN_FLAECHE    = int(os.environ.get("MOT_MIN_FLAECHE", "1200"))
 MOT_MAX_FLAECHE    = int(os.environ.get("MOT_MAX_FLAECHE", "20000"))
 MOT_MAX_HOEHE      = int(os.environ.get("MOT_MAX_HOEHE", "170"))
 MOT_MIN_STRECKE    = int(os.environ.get("MOT_MIN_STRECKE", "45"))
 MOT_SCHWELLE       = int(os.environ.get("MOT_SCHWELLE", "25"))
-MOT_MIN_BODEN      = float(os.environ.get("MOT_MIN_BODEN", "0.30"))
+MOT_MIN_BODEN      = float(os.environ.get("MOT_MIN_BODEN", "0.45"))
+# Menschen ausschließen: Eine Person erscheint in der Bewegungsmaske oft nur
+# teilweise und bleibt dann katzengroß übrig. Die Objekterkennung findet
+# Personen zuverlässig (an echten Clips 0,41 bis 0,93) und sortiert sie aus.
+# Kostet rund fünf Sekunden je Clip, läuft nur bei einem Verdacht.
+MOT_PERSONENFILTER = os.environ.get("MOT_PERSONENFILTER", "1") not in ("0","false","no")
 CAT_SAVE_CROPS     = os.environ.get("CAT_SAVE_CROPS", "1").strip() not in ("0", "false", "no")
 CAT_CAMERAS        = [c.strip() for c in os.environ.get("CAT_CAMERAS", "").split(",") if c.strip()]
 # Takt der Analyse-Schleife; bewusst getrennt vom Video-Poll, damit dessen
@@ -187,11 +192,13 @@ def _clip_untersuchen(data: bytes, crops_dir, prefix: str) -> Dict:
     gemessen blieb sie unter 0,2, nachts bei null.
     """
     if CAT_METHOD in ("bewegung", "motion") and _cat_motion is not None:
-        return _cat_motion.analyze_video(data, save_crops_to=crops_dir,
-                                         crop_prefix=prefix)
+        return _cat_motion.analyze_video(
+            data, save_crops_to=crops_dir, crop_prefix=prefix,
+            personen_pruefer=_cat_detector if MOT_PERSONENFILTER else None)
     if CAT_METHOD in ("beides", "both") and _cat_motion is not None:
-        r = _cat_motion.analyze_video(data, save_crops_to=crops_dir,
-                                      crop_prefix=prefix)
+        r = _cat_motion.analyze_video(
+            data, save_crops_to=crops_dir, crop_prefix=prefix,
+            personen_pruefer=_cat_detector if MOT_PERSONENFILTER else None)
         if r.get("cats"):
             return r
         zweit = _cat_detector.analyze_video(
@@ -1506,7 +1513,9 @@ async def api_cats_test(clip_id: Optional[int] = None, nr: int = 1,
     bewegung = {}
     if _cat_motion is not None:
         async with _cat_lock:
-            bewegung = await asyncio.to_thread(_cat_motion.analyze_video, data)
+            bewegung = await asyncio.to_thread(
+                _cat_motion.analyze_video, data, 40, None, "",
+                _cat_detector if MOT_PERSONENFILTER else None)
 
     original = _cat_detector.confidence
     versuche = {}
@@ -1640,7 +1649,9 @@ async def api_cats_frames(clip_id: Optional[int] = None, nr: int = 1,
             # Bewegungsfunde vorab bestimmen, um sie einzeichnen zu können
             bewegt = {}
             if _cat_motion is not None:
-                mr = _cat_motion.analyze_video(data)
+                mr = _cat_motion.analyze_video(
+                    data, 40, None, "",
+                    _cat_detector if MOT_PERSONENFILTER else None)
                 for st in mr.get("stellen", []):
                     bewegt.setdefault(st["bild"], []).append(st)
 

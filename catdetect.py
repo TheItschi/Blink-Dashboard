@@ -20,6 +20,7 @@ log = logging.getLogger(__name__)
 
 # COCO-Klassen
 COCO_CAT = 15
+COCO_PERSON = 0
 COCO_DOG = 16
 INPUT_SIZE = 640
 
@@ -420,15 +421,19 @@ class MotionDetector:
     im Bild mehrere hundert Pixel hoch, eine Katze wenige Dutzend.
     """
 
-    def __init__(self, min_flaeche: int = 500, max_flaeche: int = 20000,
-                 max_hoehe: int = 170, min_bodenanteil: float = 0.30,
+    def __init__(self, min_flaeche: int = 1200, max_flaeche: int = 20000,
+                 max_hoehe: int = 170, min_bodenanteil: float = 0.45,
                  min_frames: int = 3, schwelle: int = 25,
                  min_strecke: int = 45, min_fuellung: float = 0.40,
                  max_unruhe: float = 0.12):
-        self.min_flaeche = min_flaeche        # darunter: Rauschen, Blätter
+        self.min_flaeche = min_flaeche    # darunter: Blätter, Reflexe, Rauschen
         self.max_flaeche = max_flaeche        # darüber: Mensch
         self.max_hoehe = max_hoehe            # darüber: Mensch
-        self.min_bodenanteil = min_bodenanteil  # oberer Bildteil = Garten/Himmel
+        # Nur der untere Bildteil ist Terrasse; darüber liegen Rasen,
+        # Sträucher und Gras, die bei Wind ständig auslösen. Der Wert gibt
+        # an, ab welchem Anteil der Bildhöhe gesucht wird, und hängt vom
+        # Blickwinkel der jeweiligen Kamera ab.
+        self.min_bodenanteil = min_bodenanteil
         self.min_frames = min_frames          # in so vielen Bildern gesehen
         self.schwelle = schwelle              # Helligkeitsunterschied
         # Ein Tier legt Strecke zurück, wehendes Gras schwingt hin und her
@@ -444,7 +449,23 @@ class MotionDetector:
 
     def analyze_video(self, video_bytes: bytes, max_frames: int = 40,
                       save_crops_to: Optional[Path] = None,
-                      crop_prefix: str = "") -> Dict:
+                      crop_prefix: str = "",
+                      personen_pruefer: Optional["CatDetector"] = None,
+                      personen_schwelle: float = 0.30,
+                      personen_min_hoehe: int = 110) -> Dict:
+        """
+        Untersucht einen Clip auf bewegte Tiere.
+
+        personen_pruefer: Objekterkennung, die Menschen ausschließt. Nötig,
+        weil eine Person in der Bewegungsmaske häufig nur teilweise
+        erscheint – bei Tag, weil sich bei langsamer Bewegung nur die Ränder
+        abheben, nachts, weil im Infrarotbild bloß helle Kleidung hervortritt.
+        Übrig bleibt dann ein katzengroßes Stück. Gemessen an echten Clips
+        erkennt das Modell Personen mit 0,41 bis 0,93, während Katzen nie
+        über 0,2 kamen – als Ausschluss taugt es also, auch wenn es Katzen
+        nicht findet. Funde, die auf einer erkannten Person liegen, fallen
+        weg; andere bleiben, damit eine Katze neben einem Menschen zählt.
+        """
         try:
             import cv2
             import numpy as np
@@ -581,6 +602,52 @@ class MotionDetector:
                      and _strecke(g) >= self.min_strecke]
             if not echte:
                 return ergebnis
+
+            # Menschen ausschließen, bevor gezählt wird
+            if personen_pruefer is not None and echte:
+                alt = personen_pruefer.confidence
+                personen_pruefer.confidence = personen_schwelle
+                kaesten: List[Tuple[int, int, int, int]] = []
+                try:
+                    schritt = max(1, len(bilder) // 6)
+                    for b in bilder[::schritt]:
+                        for _, px1, py1, px2, py2 in personen_pruefer.detect_tiled(
+                                b, want_class=COCO_PERSON):
+                            # Nur ausgewachsene Funde: Gemessen sind echte
+                            # Personen auf der Terrasse 258 bis 381 Pixel
+                            # hoch, Fehlalarme dagegen rund 30 – ohne diese
+                            # Grenze würde ein Fehlalarm eine echte Katze
+                            # unterdrücken.
+                            if (py2 - py1) >= personen_min_hoehe:
+                                kaesten.append((px1, py1, px2, py2))
+                except Exception as exc:
+                    log.warning("Personenprüfung fehlgeschlagen: %s", exc)
+                finally:
+                    personen_pruefer.confidence = alt
+
+                if kaesten:
+                    ergebnis["personen"] = len(kaesten)
+
+                    def _auf_person(g) -> bool:
+                        # Etwas Rand, weil der Bewegungsfund meist nur ein
+                        # Teil der Person ist und neben oder unter ihr liegt –
+                        # aber nicht zu viel, sonst fällt eine Katze mit weg,
+                        # die in der Nähe eines Menschen läuft.
+                        rand = 50
+                        for _, x, y, w, h, _, _ in g:
+                            mx, my = x + w / 2, y + h / 2
+                            for px1, py1, px2, py2 in kaesten:
+                                if (px1 - rand <= mx <= px2 + rand
+                                        and py1 - rand <= my <= py2 + rand):
+                                    return True
+                        return False
+
+                    vorher = len(echte)
+                    echte = [g for g in echte if not _auf_person(g)]
+                    if vorher != len(echte):
+                        ergebnis["als_mensch_verworfen"] = vorher - len(echte)
+                    if not echte:
+                        return ergebnis
 
             ergebnis["cats"] = len(echte)
             ergebnis["frames_with_cats"] = len({e[0] for g in echte for e in g})
