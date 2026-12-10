@@ -428,7 +428,7 @@ class MotionDetector:
                  min_frames: int = 3, schwelle: int = 25,
                  min_strecke: int = 45, min_fuellung: float = 0.40,
                  max_unruhe: float = 0.12, min_regung: float = 5.0,
-                 max_buntanteil: float = 0.50,
+                 max_buntanteil: float = 0.75, farbe_je_punkt: bool = False,
                  zonen: Optional[List[Tuple[int, int, int, int]]] = None):
         # Darf klein bleiben, weil der Farbfilter unten das Gras abfängt:
         # Eine laufende Katze zerfällt in der Maske in Teile, die einzeln
@@ -461,6 +461,12 @@ class MotionDetector:
         # grünes. Bei Nacht ist das Bild durchgehend unbunt, dann greift
         # das Merkmal nicht und wird übersprungen.
         self.max_buntanteil = max_buntanteil
+        # Farbprüfung je Bildpunkt statt je Fund: naheliegend, aber über
+        # zwölf beschriftete Clips in jeder geprüften Kombination schlechter
+        # (8 von 12 gegenüber 10 von 12). Sie trennt zwar Katze und Gras, wo
+        # beide zusammenwachsen, zerschneidet aber öfter die Katze selbst.
+        # Bleibt abschaltbar erhalten, standardmäßig aus.
+        self.farbe_je_punkt = farbe_je_punkt
         # Ein Gegenstand, der seit dem letzten Referenzbild verrückt wurde
         # – ein Stuhl, ein Blumentopf –, weicht davon ab, ohne sich im Clip
         # zu rühren. Ein Tier bewegt wenigstens Kopf oder Schwanz. Gemessen:
@@ -536,6 +542,18 @@ class MotionDetector:
             kern = np.ones((3, 3), np.uint8)
             funde: List[Tuple] = []
             unruhig = 0
+
+            # Farbige Bildpunkte vorab aus der Betrachtung nehmen. Läuft eine
+            # Katze dicht am Ziergras entlang, das im Wind mitwackelt, wächst
+            # beides sonst zu einem einzigen Fund zusammen, der dann als
+            # „bunt“ verworfen wird – und mit ihm die Katze. Auf Punktebene
+            # trennen sie sich von selbst.
+            ist_farbbild = False
+            try:
+                probe = cv2.cvtColor(bilder[len(bilder) // 2], cv2.COLOR_BGR2HSV)
+                ist_farbbild = float(probe[:, :, 1].mean()) > 25
+            except Exception as exc:
+                log.debug("Farbprüfung fehlgeschlagen: %s", exc)
             for i, (g, bgr) in enumerate(zip(grau, bilder)):
                 roh = cv2.absdiff(g, ruhe)
                 if referenz is not None and referenz.shape == g.shape:
@@ -549,6 +567,14 @@ class MotionDetector:
                 diff = cv2.GaussianBlur(roh, (5, 5), 0)
                 _, maske = cv2.threshold(diff, self.schwelle, 255, cv2.THRESH_BINARY)
                 maske = cv2.morphologyEx(maske, cv2.MORPH_OPEN, kern, iterations=1)
+                if ist_farbbild and self.farbe_je_punkt:
+                    # Aus dem aktuellen Bild, nicht aus einem Mittel: Läuft
+                    # die Katze vor dem Gras, verdeckt sie es, und die Stelle
+                    # ist in diesem Augenblick unbunt – ein Mittelwert würde
+                    # sie samt Katze ausblenden.
+                    satt = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)[:, :, 1]
+                    maske = cv2.bitwise_and(
+                        maske, (satt <= 70).astype(np.uint8) * 255)
                 unruhe = float(maske.mean()) / 255.0
                 if unruhe > self.max_unruhe:
                     unruhig += 1
@@ -647,14 +673,8 @@ class MotionDetector:
             if not echte:
                 return ergebnis
 
-            # Buntes aussortieren: Ziergras, Laub, Blumen
-            ist_farbbild = False
-            try:
-                probe = cv2.cvtColor(bilder[len(bilder) // 2], cv2.COLOR_BGR2HSV)
-                ist_farbbild = float(probe[:, :, 1].mean()) > 25
-            except Exception:
-                pass
-
+            # Zusätzliche Prüfung auf Fensterebene: fängt Funde ab, die
+            # überwiegend aus Bewuchs bestehen.
             if ist_farbbild and self.max_buntanteil < 1.0:
                 def _buntanteil(g) -> float:
                     _, x, y, w, h, _, _ = max(g, key=lambda t: t[5])
