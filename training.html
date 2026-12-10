@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Trainingsdaten – Blink Dashboard</title>
+<style>
+  :root { --bg:#14161a; --feld:#1d2026; --rand:#2c313a; --text:#e6e8ec;
+          --grau:#9aa1ad; --gruen:#3fb950; --gelb:#d29922; --rot:#f85149;
+          --blau:#58a6ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;
+         padding:env(safe-area-inset-top) env(safe-area-inset-right)
+                 env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  header { display:flex; align-items:center; gap:14px; flex-wrap:wrap;
+           padding:12px 16px; background:var(--feld);
+           border-bottom:1px solid var(--rand); position:sticky; top:0; z-index:5; }
+  h1 { font-size:17px; margin:0; font-weight:600; }
+  .zurueck { color:var(--blau); text-decoration:none; }
+  .stand { margin-left:auto; color:var(--grau); font-size:13px;
+           display:flex; gap:14px; flex-wrap:wrap; }
+  .stand b { color:var(--text); font-weight:600; }
+  main { max-width:1100px; margin:0 auto; padding:18px 16px 40px; }
+  .karte { background:var(--feld); border:1px solid var(--rand);
+           border-radius:10px; padding:16px; margin-bottom:18px; }
+  .karte h2 { font-size:14px; margin:0 0 10px; color:var(--grau);
+              text-transform:uppercase; letter-spacing:.06em; font-weight:600; }
+  button { background:#262b33; color:var(--text); border:1px solid var(--rand);
+           border-radius:7px; padding:9px 14px; font-size:14px; cursor:pointer; }
+  button:hover { background:#2f353f; }
+  button:disabled { opacity:.45; cursor:default; }
+  .haupt { background:var(--blau); border-color:var(--blau); color:#09111f;
+           font-weight:600; }
+  .reihe { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  .fortschritt { height:6px; background:#262b33; border-radius:3px;
+                 overflow:hidden; margin-top:10px; }
+  .fortschritt i { display:block; height:100%; background:var(--blau); width:0; }
+  /* Prüfbereich */
+  #bildfeld { position:relative; display:inline-block; max-width:100%;
+              background:#000; border-radius:8px; overflow:hidden; }
+  #bild { display:block; max-width:100%; height:auto; }
+  #rahmen { position:absolute; border:3px solid var(--gruen);
+            box-shadow:0 0 0 9999px rgba(0,0,0,.35); cursor:move; }
+  #rahmen .griff { position:absolute; right:-7px; bottom:-7px; width:16px;
+                   height:16px; background:var(--gruen); border-radius:3px;
+                   cursor:nwse-resize; }
+  .tasten { display:flex; gap:8px; flex-wrap:wrap; margin-top:14px; }
+  .tasten button { min-width:140px; text-align:left; }
+  .tasten kbd { background:#0d1117; border:1px solid var(--rand);
+                border-radius:4px; padding:1px 6px; margin-right:8px;
+                font:600 12px ui-monospace,monospace; }
+  .vorschlag { margin:10px 0 0; font-size:14px; }
+  .marke { display:inline-block; padding:2px 9px; border-radius:11px;
+           font-size:12px; font-weight:600; }
+  .sicher { background:rgba(63,185,80,.16); color:var(--gruen); }
+  .unsicher { background:rgba(210,153,34,.16); color:var(--gelb); }
+  .nacht { background:rgba(88,166,255,.16); color:var(--blau); }
+  .hinweis { color:var(--grau); font-size:13px; margin:8px 0 0; }
+  .fertig { text-align:center; padding:40px 20px; color:var(--grau); }
+  code { background:#0d1117; padding:2px 6px; border-radius:4px;
+         font:13px ui-monospace,monospace; }
+</style>
+</head>
+<body>
+<header>
+  <a class="zurueck" href="/dashboard">&larr; Dashboard</a>
+  <h1>Trainingsdaten</h1>
+  <div class="stand" id="stand"></div>
+</header>
+
+<main>
+  <div class="karte" id="schritte">
+    <h2>Ablauf</h2>
+    <div class="reihe">
+      <button id="btnSammeln">1 &middot; Kandidaten sammeln</button>
+      <button id="btnVLM">2 &middot; Vorbeschriften lassen</button>
+      <button id="btnExport">4 &middot; Datensatz ausgeben</button>
+      <button id="btnAbbruch" style="margin-left:auto">Abbrechen</button>
+    </div>
+    <div class="fortschritt"><i id="balken"></i></div>
+    <p class="hinweis" id="jobtext">Schritt&nbsp;3 ist das Durchsehen unten.</p>
+  </div>
+
+  <div class="karte" id="pruefkarte">
+    <h2>Prüfen <span id="verbleibend" style="text-transform:none"></span></h2>
+    <div id="inhalt">
+      <div class="fertig">Noch nichts vorbeschriftet.</div>
+    </div>
+  </div>
+</main>
+
+<script>
+const KLASSEN = { 0:"weiße Katze", 1:"graue Katze", 2:"Mensch", "-1":"nichts" };
+let aktuell = null, bildMasse = null;
+
+async function hole(pfad, opt) {
+  const r = await fetch(pfad, opt);
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+function standZeigen(s) {
+  if (!s) return;
+  const k = s.je_klasse || {};
+  document.getElementById('stand').innerHTML =
+    `<span>Kandidaten <b>${s.gesamt||0}</b></span>` +
+    `<span>vorbeschriftet <b>${s.vorbeschriftet||0}</b></span>` +
+    `<span>geprüft <b>${s.geprueft||0}</b></span>` +
+    `<span>weiß <b>${k["weiße Katze"]||0}</b></span>` +
+    `<span>grau <b>${k["graue Katze"]||0}</b></span>` +
+    `<span>Nacht <b>${s.nachtaufnahmen_beschriftet||0}</b></span>`;
+  if (s.empfehlung) document.getElementById('jobtext').textContent = s.empfehlung;
+}
+
+async function standHolen() {
+  try {
+    const s = await hole('/api/training/stand');
+    standZeigen(s);
+    const j = s.sammeln || {};
+    const v = s.vlm || {};
+    const laeuft = j.laeuft || v.laeuft;
+    const job = j.laeuft ? j : v;
+    if (laeuft && job.gesamt) {
+      document.getElementById('balken').style.width =
+        Math.round(100*job.fertig/job.gesamt) + '%';
+      document.getElementById('jobtext').textContent =
+        `${job.fertig} von ${job.gesamt}` +
+        (job.neu !== undefined ? ` – ${job.neu} neu` : '') +
+        (job.fehler ? ` – ${job.fehler} Fehler` : '');
+    } else {
+      document.getElementById('balken').style.width = '0';
+      if (job.meldung && job.meldung.startsWith('abgebrochen'))
+        document.getElementById('jobtext').textContent = job.meldung;
+    }
+    return laeuft;
+  } catch (e) { return false; }
+}
+
+async function naechster() {
+  const d = await hole('/api/training/naechster');
+  const inhalt = document.getElementById('inhalt');
+  if (d.fertig) {
+    aktuell = null;
+    document.getElementById('verbleibend').textContent = '';
+    inhalt.innerHTML = '<div class="fertig">Alles durchgesehen.<br>' +
+      'Weiter mit Schritt&nbsp;4.</div>';
+    standZeigen(d);
+    return;
+  }
+  aktuell = d;
+  document.getElementById('verbleibend').textContent =
+    `– noch ${d.verbleibend}`;
+  const marke = d.sicher
+    ? '<span class="marke sicher">sicher</span>'
+    : '<span class="marke unsicher">unsicher</span>';
+  const nacht = d.nacht ? ' <span class="marke nacht">Nacht</span>' : '';
+  inhalt.innerHTML = `
+    <div id="bildfeld"><img id="bild" alt=""><div id="rahmen"><i class="griff"></i></div></div>
+    <p class="vorschlag">Vorschlag: <b>${KLASSEN[d.vorschlag] ?? '—'}</b> ${marke}${nacht}
+       <span style="color:var(--grau)"> &middot; ${d.kamera||''}</span></p>
+    <div class="tasten">
+      <button data-k="0"><kbd>1</kbd>weiße Katze</button>
+      <button data-k="1"><kbd>2</kbd>graue Katze</button>
+      <button data-k="2"><kbd>3</kbd>Mensch</button>
+      <button data-k="-1"><kbd>0</kbd>nichts</button>
+      <button data-k="uebernehmen" class="haupt"><kbd>⏎</kbd>Vorschlag übernehmen</button>
+    </div>
+    <p class="hinweis">Rahmen mit der Maus verschieben, an der Ecke ziehen zum Ändern.
+       Der Rahmen zählt nur, wenn eine Katze oder ein Mensch darauf ist.</p>`;
+
+  const bild = document.getElementById('bild');
+  bild.onload = () => {
+    bildMasse = { natW: bild.naturalWidth, natH: bild.naturalHeight,
+                  w: bild.clientWidth, h: bild.clientHeight };
+    rahmenSetzen(d.rahmen);
+  };
+  bild.src = d.bild + '?t=' + Date.now();
+  inhalt.querySelectorAll('.tasten button').forEach(b =>
+    b.onclick = () => b.dataset.k === 'uebernehmen'
+      ? senden(aktuell.vorschlag) : senden(parseInt(b.dataset.k, 10)));
+  rahmenBedienung();
+}
+
+function rahmenSetzen([x,y,w,h]) {
+  if (!bildMasse) return;
+  const sx = bildMasse.w / bildMasse.natW, sy = bildMasse.h / bildMasse.natH;
+  const r = document.getElementById('rahmen');
+  r.style.left = (x*sx)+'px'; r.style.top = (y*sy)+'px';
+  r.style.width = (w*sx)+'px'; r.style.height = (h*sy)+'px';
+}
+
+function rahmenLesen() {
+  const r = document.getElementById('rahmen');
+  if (!r || !bildMasse) return null;
+  const sx = bildMasse.natW / bildMasse.w, sy = bildMasse.natH / bildMasse.h;
+  return [Math.round(parseFloat(r.style.left)*sx),
+          Math.round(parseFloat(r.style.top)*sy),
+          Math.round(parseFloat(r.style.width)*sx),
+          Math.round(parseFloat(r.style.height)*sy)];
+}
+
+function rahmenBedienung() {
+  const r = document.getElementById('rahmen');
+  if (!r) return;
+  let modus = null, startX = 0, startY = 0, anfang = null;
+  const anfassen = (e, m) => {
+    modus = m; e.preventDefault();
+    const p = e.touches ? e.touches[0] : e;
+    startX = p.clientX; startY = p.clientY;
+    anfang = { l: parseFloat(r.style.left), t: parseFloat(r.style.top),
+               w: parseFloat(r.style.width), h: parseFloat(r.style.height) };
+  };
+  r.addEventListener('mousedown', e => anfassen(e, 'schieben'));
+  r.querySelector('.griff').addEventListener('mousedown',
+    e => { e.stopPropagation(); anfassen(e, 'groesse'); });
+  document.addEventListener('mousemove', e => {
+    if (!modus || !anfang) return;
+    const dx = e.clientX - startX, dy = e.clientY - startY;
+    if (modus === 'schieben') {
+      r.style.left = (anfang.l + dx) + 'px';
+      r.style.top  = (anfang.t + dy) + 'px';
+    } else {
+      r.style.width  = Math.max(12, anfang.w + dx) + 'px';
+      r.style.height = Math.max(12, anfang.h + dy) + 'px';
+    }
+  });
+  document.addEventListener('mouseup', () => { modus = null; anfang = null; });
+}
+
+async function senden(klasse) {
+  if (!aktuell) return;
+  const koerper = { kennung: aktuell.kennung, klasse: klasse };
+  const r = rahmenLesen();
+  if (r && klasse >= 0) koerper.rahmen = r;
+  try {
+    const s = await hole('/api/training/beschriften', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(koerper) });
+    standZeigen(s);
+    naechster();
+  } catch (e) { alert('Nicht gespeichert: ' + e.message); }
+}
+
+document.addEventListener('keydown', e => {
+  if (!aktuell || e.target.tagName === 'INPUT') return;
+  if (e.key === '1') senden(0);
+  else if (e.key === '2') senden(1);
+  else if (e.key === '3') senden(2);
+  else if (e.key === '0') senden(-1);
+  else if (e.key === 'Enter') senden(aktuell.vorschlag);
+});
+
+document.getElementById('btnSammeln').onclick = async () => {
+  const a = await hole('/api/training/sammeln', {method:'POST'});
+  document.getElementById('jobtext').textContent =
+    a.gestartet ? `Durchsuche ${a.clips} Clips…` : 'Läuft bereits.';
+  verfolgen();
+};
+document.getElementById('btnVLM').onclick = async () => {
+  const a = await hole('/api/training/vorbeschriften', {method:'POST'});
+  document.getElementById('jobtext').textContent = a.gestartet
+    ? `${a.kandidaten} Kandidaten an ${a.modell} …`
+    : (a.hinweis || 'Läuft bereits.');
+  verfolgen();
+};
+document.getElementById('btnExport').onclick = async () => {
+  document.getElementById('jobtext').textContent = 'Erzeuge Datensatz…';
+  const a = await hole('/api/training/export', {method:'POST'});
+  if (a.fehler) { document.getElementById('jobtext').textContent = a.fehler; return; }
+  document.getElementById('jobtext').innerHTML =
+    `Fertig: ${a.training} zum Training, ${a.pruefung} zum Prüfen, ` +
+    `${a.ohne_tier} Gegenbeispiele. ` +
+    `<a href="/api/training/datensatz.zip" style="color:var(--blau)">herunterladen</a>`;
+};
+document.getElementById('btnAbbruch').onclick = () =>
+  fetch('/api/training/abbrechen', {method:'POST'});
+
+let verfolger = null;
+function verfolgen() {
+  if (verfolger) clearInterval(verfolger);
+  verfolger = setInterval(async () => {
+    const laeuft = await standHolen();
+    if (!laeuft) { clearInterval(verfolger); verfolger = null; naechster(); }
+  }, 2000);
+}
+
+standHolen();
+naechster().catch(()=>{});
+setInterval(standHolen, 15000);
+</script>
+</body>
+</html>

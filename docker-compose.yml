@@ -21,6 +21,14 @@ services:
       # Erkennungsschwelle 0..1 – niedriger = empfindlicher, mehr Fehlalarme
       # Verfahren: bewegung (Normalfall) | modell | beides
       - CAT_METHOD=bewegung
+      # Nach dem Training: auf "modell" stellen und das eigene ONNX
+      # in data/models legen. Die Filter unten werden dann nicht mehr gebraucht.
+      # - CAT_MODELL=eigenes.onnx
+      # - CAT_MODELL_GROESSE=960
+      # Lokales Vision-Modell, das die Trainingsdaten vorbeschriftet.
+      # Wird nur fuer diesen einen Durchlauf gebraucht, nicht im Betrieb.
+      - VLM_URL=http://192.168.100.128:11434
+      - VLM_MODELL=unsloth/gemma-4-26B-A4B-it-GGUF:MXFP4_MOE
       # Grenzwerte der Bewegungsauswertung, je nach Kamerahöhe anzupassen:
       # MOT_MAX_HOEHE trennt Katze von Mensch, MOT_MIN_STRECKE hält
       # wehendes Gras heraus, MOT_MIN_BODEN blendet den oberen Bildteil aus.

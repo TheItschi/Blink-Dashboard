@@ -36,24 +36,48 @@ class CatDetector:
     """Erkennt Katzen in einzelnen Bildern. Thread-sicher ist nur das Laden,
     die Inferenz selbst wird vom Aufrufer serialisiert."""
 
-    def __init__(self, model_dir: Path, confidence: float = 0.35):
+    def __init__(self, model_dir: Path, confidence: float = 0.35,
+                 modell: str = "", eingabe: int = 0, eigene_klassen: int = 0):
+        """
+        modell: Dateiname eines eigenen, nachtrainierten Modells im
+            Modellordner. Leer bedeutet das allgemeine Modell, das bei
+            Bedarf heruntergeladen wird.
+        eingabe: Kantenlänge der Modelleingabe. Ein eigenes Modell wird
+            sinnvollerweise auf 960 statt 640 trainiert, weil die Tiere
+            im Bild klein sind.
+        eigene_klassen: Anzahl der Klassen eines eigenen Modells
+            (0 weiße Katze, 1 graue Katze, 2 Mensch). Bei 0 gilt die
+            COCO-Einteilung des allgemeinen Modells.
+        """
         self.model_dir = Path(model_dir)
         self.confidence = confidence
+        self.modell = modell.strip()
+        self.eingabe = int(eingabe) if eingabe else INPUT_SIZE
+        self.eigene_klassen = int(eigene_klassen)
         self._sess = None
         self._iname = None
         self._np = None
         self._cv2 = None
 
+    @property
+    def ist_eigenes(self) -> bool:
+        return bool(self.modell)
+
     # ── Modell bereitstellen ──────────────────────────────
 
     def _model_path(self) -> Path:
-        return self.model_dir / MODEL_NAME
+        return self.model_dir / (self.modell or MODEL_NAME)
 
     def ensure_model(self) -> bool:
         """Lädt das Modell herunter, falls noch nicht vorhanden."""
         path = self._model_path()
         if path.exists() and path.stat().st_size > 1_000_000:
             return True
+        if self.ist_eigenes:
+            # Ein eigenes Modell gibt es nirgends zum Herunterladen.
+            log.error("Eigenes Modell '%s' liegt nicht in %s. Entweder dorthin "
+                      "legen oder CAT_MODELL leeren.", self.modell, self.model_dir)
+            return False
         try:
             self.model_dir.mkdir(parents=True, exist_ok=True)
             log.info("Lade Erkennungsmodell nach %s …", path)
@@ -100,10 +124,10 @@ class CatDetector:
     def _letterbox(self, img):
         np, cv2 = self._np, self._cv2
         h, w = img.shape[:2]
-        r = min(INPUT_SIZE / h, INPUT_SIZE / w)
+        r = min(self.eingabe / h, self.eingabe / w)
         nh, nw = int(round(h * r)), int(round(w * r))
-        canvas = np.full((INPUT_SIZE, INPUT_SIZE, 3), 114, dtype=np.uint8)
-        top, left = (INPUT_SIZE - nh) // 2, (INPUT_SIZE - nw) // 2
+        canvas = np.full((self.eingabe, self.eingabe, 3), 114, dtype=np.uint8)
+        top, left = (self.eingabe - nh) // 2, (self.eingabe - nw) // 2
         canvas[top:top + nh, left:left + nw] = cv2.resize(
             img, (nw, nh), interpolation=cv2.INTER_LINEAR
         )

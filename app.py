@@ -22,7 +22,8 @@ from typing import Optional, List, Dict
 import uvicorn
 from aiohttp import ClientSession
 from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import (HTMLResponse, StreamingResponse, JSONResponse,
+                               RedirectResponse, Response, FileResponse)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from blinkpy.blinkpy import Blink, BlinkTwoFARequiredError
@@ -116,6 +117,11 @@ CAT_TILES          = os.environ.get("CAT_TILES", "3x2")
 # arbeitet. "modell" nutzt die Objekterkennung (erkennt kleine Tiere aus
 # dieser Höhe kaum), "beides" meldet, wenn eines von beiden anschlägt.
 CAT_METHOD         = os.environ.get("CAT_METHOD", "bewegung").lower()
+# Eigenes, auf den eigenen Aufnahmen nachtrainiertes Modell. Liegt eines
+# vor, erübrigen sich die Filter für Gras, Möbel und Menschen: Es kennt
+# die Perspektive, beide Katzen und die Nachtaufnahmen.
+CAT_MODELL         = os.environ.get("CAT_MODELL", "").strip()
+CAT_MODELL_GROESSE = int(os.environ.get("CAT_MODELL_GROESSE", "960"))
 # Grenzwerte der Bewegungsauswertung, je nach Kamerahöhe anzupassen
 MOT_MIN_FLAECHE    = int(os.environ.get("MOT_MIN_FLAECHE", "250"))
 MOT_MAX_FLAECHE    = int(os.environ.get("MOT_MAX_FLAECHE", "20000"))
@@ -128,6 +134,11 @@ MOT_MIN_BODEN      = float(os.environ.get("MOT_MIN_BODEN", "0.25"))
 # Personen zuverlässig (an echten Clips 0,41 bis 0,93) und sortiert sie aus.
 # Kostet rund fünf Sekunden je Clip, läuft nur bei einem Verdacht.
 MOT_PERSONENFILTER = os.environ.get("MOT_PERSONENFILTER", "1") not in ("0","false","no")
+# Lokales Vision-Modell, das die Trainingsdaten vorbeschriftet. Läuft nur
+# für diesen einen Durchlauf, nicht im Dauerbetrieb.
+VLM_URL    = os.environ.get("VLM_URL", "http://192.168.100.128:11434")
+VLM_MODELL = os.environ.get("VLM_MODELL",
+                            "unsloth/gemma-4-26B-A4B-it-GGUF:MXFP4_MOE")
 CAT_SAVE_CROPS     = os.environ.get("CAT_SAVE_CROPS", "1").strip() not in ("0", "false", "no")
 CAT_CAMERAS        = [c.strip() for c in os.environ.get("CAT_CAMERAS", "").split(",") if c.strip()]
 # Takt der Analyse-Schleife; bewusst getrennt vom Video-Poll, damit dessen
@@ -151,6 +162,9 @@ CROPS_DIR  = DATA_DIR / "cat_crops"
 _cat_detector = None
 _cat_motion   = None
 _cat_szenen   = None
+_training     = None
+_sammel_job   = {"laeuft": False, "fertig": 0, "gesamt": 0, "neu": 0, "meldung": ""}
+_vlm_job      = {"laeuft": False, "fertig": 0, "gesamt": 0, "fehler": 0, "meldung": ""}
 _cat_store    = None
 _cat_notifier = None
 _cat_lock     = asyncio.Lock()   # Auswertung serialisieren (CPU-gebunden)
@@ -165,13 +179,19 @@ def _init_cat_detection() -> None:
     try:
         from catdetect import (CatDetector, DetectionStore, DomoticzNotifier,
                                MotionDetector, SzenenSpeicher)
-        _cat_detector = CatDetector(MODELS_DIR, confidence=CAT_CONFIDENCE)
+        _cat_detector = CatDetector(
+            MODELS_DIR, confidence=CAT_CONFIDENCE, modell=CAT_MODELL,
+            eingabe=CAT_MODELL_GROESSE if CAT_MODELL else 0,
+            eigene_klassen=len(["weisse_katze", "graue_katze", "mensch"])
+            if CAT_MODELL else 0)
         _cat_motion   = MotionDetector(
             min_flaeche=MOT_MIN_FLAECHE, max_flaeche=MOT_MAX_FLAECHE,
             max_hoehe=MOT_MAX_HOEHE, min_bodenanteil=MOT_MIN_BODEN,
             min_strecke=MOT_MIN_STRECKE, schwelle=MOT_SCHWELLE,
         )
         _cat_szenen   = SzenenSpeicher(DATA_DIR / "szene")
+        from training import Trainingsdaten
+        globals()["_training"] = Trainingsdaten(DATA_DIR / "training")
         _cat_store    = DetectionStore(DATA_DIR / "cat_detections.json")
         _cat_notifier = DomoticzNotifier(
             DOMOTICZ_URL, DOMOTICZ_CAT_IDX, DOMOTICZ_TEXT_IDX,
@@ -194,6 +214,9 @@ def _clip_untersuchen(data: bytes, crops_dir, prefix: str,
     eine Katze aus dieser Kamerahöhe nicht – an acht echten Aufnahmen
     gemessen blieb sie unter 0,2, nachts bei null.
     """
+    if _cat_detector is not None and _cat_detector.ist_eigenes \
+            and CAT_METHOD not in ("bewegung", "motion"):
+        return _eigenes_modell_auswerten(data, crops_dir, prefix)
     if CAT_METHOD in ("bewegung", "motion") and _cat_motion is not None:
         _cat_motion.zonen = (_cat_szenen.zonen(kamera)
                              if _cat_szenen is not None else [])
@@ -216,6 +239,59 @@ def _clip_untersuchen(data: bytes, crops_dir, prefix: str,
         return zweit
     return _cat_detector.analyze_video(data, CAT_FRAMES, crops_dir,
                                        prefix, CAT_TILES)
+
+
+def _eigenes_modell_auswerten(data: bytes, crops_dir, prefix: str) -> Dict:
+    """
+    Wertet einen Clip mit dem eigenen Modell aus und unterscheidet dabei
+    die beiden Katzen. Menschen sind mittrainiert und werden gemeldet,
+    aber nicht als Katze gezählt.
+    """
+    ergebnis = {"cats": 0, "confidence": 0.0, "frames_with_cats": 0,
+                "verfahren": f"eigenes Modell ({CAT_MODELL})"}
+    namen = {0: "weiße Katze", 1: "graue Katze", 2: "Mensch"}
+    je_klasse: Dict[str, float] = {}
+    try:
+        import tempfile, cv2
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+            f.write(data); tmp = f.name
+        try:
+            cap = cv2.VideoCapture(tmp)
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            schritt = max(1, total // (CAT_FRAMES + 1)) if total > 0 else 8
+            geprueft, i = 0, 0
+            while geprueft < CAT_FRAMES:
+                ok, fr = cap.read()
+                if not ok or fr is None:
+                    break
+                if i % schritt == 0 and i > 0:
+                    geprueft += 1
+                    for klasse, name in namen.items():
+                        for conf, *_ in _cat_detector.detect_in_image(
+                                fr, want_class=klasse):
+                            je_klasse[name] = max(je_klasse.get(name, 0.0), conf)
+                i += 1
+            cap.release()
+            ergebnis["frames_checked"] = geprueft
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    except Exception as exc:
+        ergebnis["error"] = str(exc)
+        return ergebnis
+
+    katzen = [n for n in ("weiße Katze", "graue Katze") if n in je_klasse]
+    ergebnis["cats"] = len(katzen)
+    ergebnis["welche"] = katzen
+    if je_klasse:
+        ergebnis["je_klasse"] = {k: round(v, 3) for k, v in je_klasse.items()}
+        ergebnis["confidence"] = round(
+            max([je_klasse[n] for n in katzen], default=0.0), 3)
+    if "Mensch" in je_klasse:
+        ergebnis["personen"] = 1
+    return ergebnis
 
 
 def _referenz_pflegen(data: bytes, kamera: str, ergebnis: Dict) -> None:
@@ -1764,6 +1840,259 @@ async def api_cats_frames(clip_id: Optional[int] = None, nr: int = 1,
         "X-Clip": f"{v.get('device_name')} {v.get('_ts_display')} "
                   f"id={v.get('_clip_id')}",
     })
+
+
+def _ist_nachtaufnahme(bild) -> bool:
+    """Infrarotaufnahmen sind durchgehend unbunt."""
+    try:
+        import cv2
+        hsv = cv2.cvtColor(bild, cv2.COLOR_BGR2HSV)
+        return float(hsv[:, :, 1].mean()) <= 25
+    except Exception:
+        return False
+
+
+async def _kandidaten_sammeln(max_clips: int, je_clip: int) -> None:
+    """
+    Durchsucht gespeicherte Clips nach Kandidaten für das Training.
+
+    Bewusst empfindlicher eingestellt als die laufende Erkennung: Ein
+    Vorschlag zu viel kostet einen Tastendruck, ein übersehener kostet ein
+    Trainingsbild. Gegenbeispiele – Gras, Möbel, leere Terrasse – sind
+    ausdrücklich erwünscht, denn ohne sie meldet das fertige Modell später
+    jeden Grasbusch.
+    """
+    from catdetect import MotionDetector
+    sucher = MotionDetector(
+        min_flaeche=200, min_strecke=10, min_regung=1.5,
+        min_bodenanteil=0.15, min_frames=2, max_buntanteil=1.0,
+    )
+    clips = list(_video_cache)[:max_clips]
+    _sammel_job.update({"laeuft": True, "fertig": 0, "gesamt": len(clips),
+                        "neu": 0, "meldung": "läuft"})
+    try:
+        import cv2, tempfile
+        for v in clips:
+            if not _sammel_job["laeuft"]:
+                break
+            try:
+                sync_module = _blink.sync.get(v.get("_sync_name", ""))
+                item = v.get("_item")
+                if sync_module is None or item is None:
+                    continue
+                data = await _fetch_clip_bytes(sync_module, item)
+                if not data:
+                    continue
+
+                def _arbeiten(daten: bytes, kamera: str, clip_id) -> int:
+                    r = sucher.analyze_video(daten)
+                    stellen = r.get("stellen", [])[:je_clip]
+                    if not stellen:
+                        return 0
+                    with tempfile.NamedTemporaryFile(suffix=".mp4",
+                                                     delete=False) as f:
+                        f.write(daten); tmp = f.name
+                    try:
+                        cap = cv2.VideoCapture(tmp)
+                        bilder = []
+                        while len(bilder) < 40:
+                            ok, fr = cap.read()
+                            if not ok:
+                                break
+                            bilder.append(fr)
+                        cap.release()
+                        n = 0
+                        for st in stellen:
+                            nr = min(st["bild"], len(bilder) - 1)
+                            if nr < 0:
+                                continue
+                            if _training.aufnehmen(
+                                    bilder[nr], kamera, f"{clip_id}_{nr}",
+                                    (st["x"], st["y"], st["b"], st["h"]),
+                                    nacht=_ist_nachtaufnahme(bilder[nr])):
+                                n += 1
+                        return n
+                    finally:
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass
+
+                async with _cat_lock:
+                    neu = await asyncio.to_thread(
+                        _arbeiten, data, v.get("device_name", ""),
+                        v.get("_clip_id"))
+                _sammel_job["neu"] += neu
+            except Exception as exc:
+                log.debug("Clip übersprungen: %s", exc)
+            finally:
+                _sammel_job["fertig"] += 1
+        _sammel_job["meldung"] = "fertig"
+    finally:
+        _sammel_job["laeuft"] = False
+
+
+@app.post("/api/training/sammeln")
+async def api_training_sammeln(max_clips: int = 200, je_clip: int = 2):
+    """Startet die Suche nach Trainingskandidaten in den vorhandenen Clips."""
+    if _training is None:
+        raise HTTPException(status_code=404, detail="Trainingsteil nicht bereit")
+    if _sammel_job["laeuft"]:
+        return JSONResponse({"laeuft": True, **_sammel_job})
+    asyncio.create_task(_kandidaten_sammeln(max_clips, je_clip))
+    return JSONResponse({"gestartet": True, "clips": min(max_clips, len(_video_cache))})
+
+
+@app.get("/api/training/stand")
+async def api_training_stand():
+    if _training is None:
+        raise HTTPException(status_code=404, detail="Trainingsteil nicht bereit")
+    return JSONResponse({"sammeln": dict(_sammel_job), "vlm": dict(_vlm_job),
+                         **_training.stand()})
+
+
+@app.get("/training", response_class=HTMLResponse)
+async def seite_training(request: Request):
+    if not is_logged_in():
+        return RedirectResponse("/", status_code=302)
+    return templates.TemplateResponse(request=request, name="training.html",
+                                      context={})
+
+
+async def _vorbeschriften(grenze: int) -> None:
+    """Lässt das lokale Vision-Modell die offenen Kandidaten einordnen."""
+    from training import Vorbeschrifter
+    import cv2
+
+    v = Vorbeschrifter(VLM_URL, VLM_MODELL)
+    offen = _training.offen()[:grenze]
+    _vlm_job.update({"laeuft": True, "fertig": 0, "gesamt": len(offen),
+                     "fehler": 0, "meldung": "läuft"})
+    try:
+        for kennung in offen:
+            if not _vlm_job["laeuft"]:
+                break
+            eintrag = _training.eintrag(kennung)
+            if eintrag is None:
+                continue
+            pfad = _training.bilder_dir / eintrag["bild"]
+            bild = await asyncio.to_thread(cv2.imread, str(pfad))
+            if bild is None:
+                _vlm_job["fehler"] += 1
+                _vlm_job["fertig"] += 1
+                continue
+            x, y, w, h = eintrag.get("rahmen") or eintrag["vorschlag"]
+            antwort = await asyncio.to_thread(v.fragen, bild, (x, y, w, h))
+            if antwort.get("fehler"):
+                _vlm_job["fehler"] += 1
+                if _vlm_job["fehler"] <= 3:
+                    log.warning("Vision-Modell: %s", antwort["fehler"])
+                if _vlm_job["fehler"] > 10 and _vlm_job["fertig"] < 15:
+                    _vlm_job["meldung"] = (f"abgebrochen – {VLM_URL} antwortet "
+                                           f"nicht wie erwartet: "
+                                           f"{antwort['fehler'][:120]}")
+                    break
+            else:
+                _training.vorschlag_merken(kennung, antwort.get("klasse"),
+                                           antwort.get("sicher", False),
+                                           antwort.get("roh", ""))
+            _vlm_job["fertig"] += 1
+        if not _vlm_job["meldung"].startswith("abgebrochen"):
+            _vlm_job["meldung"] = "fertig"
+    finally:
+        _vlm_job["laeuft"] = False
+
+
+@app.post("/api/training/vorbeschriften")
+async def api_training_vorbeschriften(grenze: int = 500):
+    if _training is None:
+        raise HTTPException(status_code=404, detail="Trainingsteil nicht bereit")
+    if _vlm_job["laeuft"]:
+        return JSONResponse({"laeuft": True, **_vlm_job})
+    offen = len(_training.offen())
+    if not offen:
+        return JSONResponse({"gestartet": False,
+                             "hinweis": "Keine offenen Kandidaten – erst sammeln."})
+    asyncio.create_task(_vorbeschriften(grenze))
+    return JSONResponse({"gestartet": True, "kandidaten": min(grenze, offen),
+                         "modell": VLM_MODELL, "adresse": VLM_URL})
+
+
+@app.post("/api/training/abbrechen")
+async def api_training_abbrechen():
+    _sammel_job["laeuft"] = False
+    _vlm_job["laeuft"] = False
+    return JSONResponse({"ok": True})
+
+
+@app.get("/api/training/naechster")
+async def api_training_naechster():
+    """Nächster zu prüfender Kandidat – die zweifelhaften zuerst."""
+    if _training is None:
+        raise HTTPException(status_code=404, detail="Trainingsteil nicht bereit")
+    offen = _training.zu_pruefen()
+    if not offen:
+        return JSONResponse({"fertig": True, **_training.stand()})
+    kennung = offen[0]
+    e = _training.eintrag(kennung)
+    return JSONResponse({
+        "kennung": kennung,
+        "bild": f"/api/training/bild/{kennung}",
+        "rahmen": e.get("rahmen") or e["vorschlag"],
+        "vorschlag": e.get("auto"),
+        "sicher": e.get("auto_sicher"),
+        "begruendung": e.get("auto_roh", ""),
+        "kamera": e.get("kamera"),
+        "nacht": e.get("nacht"),
+        "verbleibend": len(offen),
+    })
+
+
+@app.get("/api/training/bild/{kennung}")
+async def api_training_bild(kennung: str):
+    if _training is None:
+        raise HTTPException(status_code=404)
+    e = _training.eintrag(kennung)
+    if e is None:
+        raise HTTPException(status_code=404)
+    pfad = _training.bilder_dir / e["bild"]
+    if not pfad.exists():
+        raise HTTPException(status_code=404)
+    return FileResponse(str(pfad), media_type="image/jpeg")
+
+
+@app.post("/api/training/beschriften")
+async def api_training_beschriften(request: Request):
+    if _training is None:
+        raise HTTPException(status_code=404, detail="Trainingsteil nicht bereit")
+    daten = await request.json()
+    kennung = daten.get("kennung")
+    klasse = daten.get("klasse")
+    rahmen = daten.get("rahmen")
+    if not kennung or klasse is None:
+        raise HTTPException(status_code=400, detail="kennung und klasse nötig")
+    if not _training.beschriften(kennung, int(klasse), rahmen):
+        raise HTTPException(status_code=404, detail="Unbekannter Kandidat")
+    return JSONResponse({"ok": True, **_training.stand()})
+
+
+@app.post("/api/training/export")
+async def api_training_export():
+    if _training is None:
+        raise HTTPException(status_code=404, detail="Trainingsteil nicht bereit")
+    ziel = DATA_DIR / "training" / "datensatz.zip"
+    ergebnis = await asyncio.to_thread(_training.exportieren, ziel)
+    return JSONResponse(ergebnis)
+
+
+@app.get("/api/training/datensatz.zip")
+async def api_training_datensatz():
+    pfad = DATA_DIR / "training" / "datensatz.zip"
+    if not pfad.exists():
+        raise HTTPException(status_code=404,
+                            detail="Noch nicht erzeugt – erst /api/training/export")
+    return FileResponse(str(pfad), media_type="application/zip",
+                        filename="katzen_datensatz.zip")
 
 
 @app.post("/api/cats/rescan")

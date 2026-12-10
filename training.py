@@ -1,0 +1,491 @@
+"""
+Sammeln und Beschriften von Trainingsdaten für ein eigenes Erkennungsmodell.
+
+Hintergrund: Ein auf Alltagsfotos trainiertes Modell erkennt diese Katzen
+nicht – aus vier Metern Höhe, im Fischauge und nachts im Infrarotbild
+blieb es unter 0,2 Konfidenz. Handgeschriebene Filter über Bewegung,
+Farbe und Größe kamen auf eine Trefferquote, die im Betrieb bei etwa der
+Hälfte lag, und jede weitere Regel verbesserte einen Fall auf Kosten
+zweier anderer.
+
+Ein auf den eigenen Aufnahmen nachtrainiertes Modell kennt dagegen genau
+diese Perspektive, diese Kameras und diese beiden Tiere. Dieses Modul
+liefert die Grundlage dafür: Es gewinnt Kandidaten aus vorhandenen Clips,
+nimmt die Beschriftung entgegen und gibt den Datensatz im YOLO-Format aus.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import random
+import re
+import shutil
+import time
+import zipfile
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+log = logging.getLogger("blink.training")
+
+# Klassen des eigenen Modells. Menschen werden mittrainiert, damit das
+# Modell sie von sich aus unterscheidet – der bisherige Umweg über eine
+# zweite Erkennung entfällt damit.
+KLASSEN = ["weisse_katze", "graue_katze", "mensch"]
+KLASSEN_ANZEIGE = {
+    0: "weiße Katze",
+    1: "graue Katze",
+    2: "Mensch",
+}
+
+
+class Trainingsdaten:
+    """
+    Verwaltet den Vorrat an Trainingsbildern.
+
+    Je Kandidat liegen ein Vollbild als JPEG und ein Eintrag in einer
+    JSON-Datei. Das Vollbild wird gebraucht, nicht nur der Ausschnitt:
+    Ein Erkennungsmodell lernt auch, wo im Bild etwas zu erwarten ist und
+    wie der Hintergrund aussieht.
+    """
+
+    def __init__(self, ordner: Path):
+        self.ordner = Path(ordner)
+        self.bilder_dir = self.ordner / "bilder"
+        self.bilder_dir.mkdir(parents=True, exist_ok=True)
+        self._datei = self.ordner / "kandidaten.json"
+        self._daten: Dict[str, Dict] = {}
+        self._laden()
+
+    def _laden(self) -> None:
+        try:
+            if self._datei.exists():
+                self._daten = json.loads(self._datei.read_text(encoding="utf-8"))
+        except Exception as exc:
+            log.warning("Kandidaten nicht lesbar: %s", exc)
+            self._daten = {}
+
+    def _speichern(self) -> None:
+        try:
+            self._datei.write_text(json.dumps(self._daten, indent=1),
+                                   encoding="utf-8")
+        except Exception as exc:
+            log.warning("Kandidaten nicht speicherbar: %s", exc)
+
+    # ---- Kandidaten aufnehmen -------------------------------------------
+    def aufnehmen(self, bild, kamera: str, clip_id, rahmen: Tuple[int, int, int, int],
+                  nacht: bool = False) -> Optional[str]:
+        """
+        Legt ein Vollbild mit vorgeschlagenem Rahmen ab. Gibt die Kennung
+        zurück, oder None, wenn schon genug Ähnliches vorliegt.
+        """
+        try:
+            import cv2
+        except ImportError:
+            return None
+
+        # Dateinamen ohne Leerzeichen und Umlaute: Die Bilder werden später
+        # auf einem anderen Rechner und von anderen Werkzeugen gelesen.
+        kurz = re.sub(r"[^A-Za-z0-9]+", "_", kamera).strip("_") or "kamera"
+        kennung = f"{kurz}_{clip_id}_{int(time.time() * 1000) % 100000}"
+        if kennung in self._daten:
+            return None
+        pfad = self.bilder_dir / f"{kennung}.jpg"
+        try:
+            cv2.imwrite(str(pfad), bild, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        except Exception as exc:
+            log.warning("Trainingsbild nicht gespeichert: %s", exc)
+            return None
+
+        x, y, w, h = rahmen
+        self._daten[kennung] = {
+            "bild": pfad.name,
+            "kamera": kamera,
+            "clip_id": str(clip_id),
+            "vorschlag": [int(x), int(y), int(w), int(h)],
+            "nacht": bool(nacht),
+            "klasse": None,          # endgültige Beschriftung
+            "auto": None,            # Vorschlag des Vision-Modells
+            "auto_sicher": False,    # hat es sich festgelegt?
+            "geprueft": False,       # vom Menschen angesehen
+            "rahmen": None,          # vom Menschen bestätigter Rahmen
+            "zeit": time.time(),
+        }
+        self._speichern()
+        return kennung
+
+    # ---- Beschriften -----------------------------------------------------
+    def offen(self) -> List[str]:
+        """Kandidaten ohne Vorschlag des Vision-Modells."""
+        return [k for k, v in self._daten.items() if v.get("auto") is None]
+
+    def zu_pruefen(self) -> List[str]:
+        """
+        Vorbeschriftete, noch nicht geprüfte Kandidaten – die zweifelhaften
+        zuerst. Wer von oben nach unten durchsieht, findet die Fehler in den
+        ersten Minuten und kann den Rest guten Gewissens stehen lassen.
+        """
+        offen = [k for k, v in self._daten.items()
+                 if v.get("auto") is not None and not v.get("geprueft")]
+
+        def rang(k: str):
+            v = self._daten[k]
+            return (
+                bool(v.get("auto_sicher")),      # unsichere zuerst
+                v.get("auto") == -1,             # „nichts“ ist meist richtig
+                not v.get("nacht"),              # Nachtaufnahmen früher
+                v.get("zeit", 0),
+            )
+
+        offen.sort(key=rang)
+        return offen
+
+    def vorschlag_merken(self, kennung: str, klasse: Optional[int],
+                         sicher: bool, roh: str = "") -> None:
+        if kennung in self._daten:
+            self._daten[kennung]["auto"] = klasse
+            self._daten[kennung]["auto_sicher"] = bool(sicher)
+            if roh:
+                self._daten[kennung]["auto_roh"] = roh[:200]
+            # Der Vorschlag gilt, bis ein Mensch widerspricht.
+            if self._daten[kennung].get("klasse") is None:
+                self._daten[kennung]["klasse"] = klasse
+            self._speichern()
+
+    def eintrag(self, kennung: str) -> Optional[Dict]:
+        return self._daten.get(kennung)
+
+    def beschriften(self, kennung: str, klasse: Optional[int],
+                    rahmen: Optional[List[int]] = None) -> bool:
+        """
+        klasse: 0..2 nach KLASSEN, oder -1 für „nichts drauf“ (taugt als
+        Gegenbeispiel), oder None zum Zurücksetzen.
+        """
+        if kennung not in self._daten:
+            return False
+        self._daten[kennung]["klasse"] = klasse
+        self._daten[kennung]["geprueft"] = True
+        if rahmen:
+            self._daten[kennung]["rahmen"] = [int(v) for v in rahmen]
+        self._speichern()
+        return True
+
+    def stand(self) -> Dict:
+        gesamt = len(self._daten)
+        fertig = [v for v in self._daten.values() if v.get("klasse") is not None]
+        vorbeschriftet = sum(1 for v in self._daten.values()
+                             if v.get("auto") is not None)
+        geprueft = sum(1 for v in self._daten.values() if v.get("geprueft"))
+        korrigiert = sum(1 for v in self._daten.values()
+                         if v.get("geprueft") and v.get("auto") != v.get("klasse"))
+        je_klasse: Dict[str, int] = {}
+        for v in fertig:
+            k = v["klasse"]
+            name = "nichts" if k == -1 else KLASSEN_ANZEIGE.get(k, str(k))
+            je_klasse[name] = je_klasse.get(name, 0) + 1
+        nacht_fertig = sum(1 for v in fertig if v.get("nacht"))
+        return {
+            "gesamt": gesamt,
+            "vorbeschriftet": vorbeschriftet,
+            "geprueft": geprueft,
+            "davon_korrigiert": korrigiert,
+            "beschriftet": len(fertig),
+            "offen": gesamt - len(fertig),
+            "je_klasse": je_klasse,
+            "nachtaufnahmen_beschriftet": nacht_fertig,
+            "empfehlung": self._empfehlung(je_klasse, nacht_fertig),
+        }
+
+    @staticmethod
+    def _empfehlung(je_klasse: Dict[str, int], nacht: int) -> str:
+        katzen = (je_klasse.get("weiße Katze", 0) + je_klasse.get("graue Katze", 0))
+        if katzen < 80:
+            return (f"Noch zu wenig: {katzen} Katzenbilder. Für einen ersten "
+                    f"Versuch sind 150 bis 200 sinnvoll, je Katze mindestens 60.")
+        if nacht < 40:
+            return (f"Nachtaufnahmen fehlen ({nacht}). Ohne sie bleibt das "
+                    f"Modell nachts blind – etwa ein Drittel sollten es sein.")
+        knapp = [n for n in ("weiße Katze", "graue Katze")
+                 if je_klasse.get(n, 0) < 60]
+        if knapp:
+            return f"Zu wenig Bilder für: {', '.join(knapp)} (je 60 anstreben)."
+        return "Datenmenge reicht für einen ersten Trainingslauf."
+
+    # ---- Ausgabe im YOLO-Format -----------------------------------------
+    def exportieren(self, ziel_zip: Path, anteil_pruefung: float = 0.2) -> Dict:
+        """
+        Schreibt den Datensatz als ZIP im YOLO-Format.
+
+        Bilder ohne Tier kommen als Gegenbeispiele mit: leere Label-Datei.
+        Das ist kein Beiwerk – ohne sie meldet das Modell später Gras und
+        Gartenmöbel als Katze, also genau die Fehler von vorher.
+        """
+        try:
+            import cv2
+        except ImportError:
+            return {"fehler": "OpenCV fehlt"}
+
+        fertig = [(k, v) for k, v in self._daten.items()
+                  if v.get("klasse") is not None]
+        if not fertig:
+            return {"fehler": "Nichts beschriftet"}
+
+        arbeit = self.ordner / "_export"
+        shutil.rmtree(arbeit, ignore_errors=True)
+        for teil in ("train", "val"):
+            (arbeit / "images" / teil).mkdir(parents=True, exist_ok=True)
+            (arbeit / "labels" / teil).mkdir(parents=True, exist_ok=True)
+
+        random.Random(42).shuffle(fertig)
+        grenze = max(1, int(len(fertig) * (1 - anteil_pruefung)))
+        zahl = {"train": 0, "val": 0, "ohne_tier": 0}
+
+        for i, (kennung, v) in enumerate(fertig):
+            teil = "train" if i < grenze else "val"
+            quelle = self.bilder_dir / v["bild"]
+            if not quelle.exists():
+                continue
+            bild = cv2.imread(str(quelle))
+            if bild is None:
+                continue
+            H, W = bild.shape[:2]
+            shutil.copy2(quelle, arbeit / "images" / teil / v["bild"])
+
+            zeilen = []
+            if v["klasse"] is not None and v["klasse"] >= 0:
+                x, y, w, h = v.get("rahmen") or v["vorschlag"]
+                # YOLO erwartet Mittelpunkt und Maße, auf die Bildgröße bezogen
+                mx, my = (x + w / 2) / W, (y + h / 2) / H
+                bw, bh = w / W, h / H
+                if 0 < bw <= 1 and 0 < bh <= 1 and 0 <= mx <= 1 and 0 <= my <= 1:
+                    zeilen.append(f"{v['klasse']} {mx:.6f} {my:.6f} "
+                                  f"{bw:.6f} {bh:.6f}")
+            else:
+                zahl["ohne_tier"] += 1
+
+            (arbeit / "labels" / teil / f"{Path(v['bild']).stem}.txt").write_text(
+                "\n".join(zeilen), encoding="utf-8")
+            zahl[teil] += 1
+
+        (arbeit / "data.yaml").write_text(
+            "path: .\n"
+            "train: images/train\n"
+            "val: images/val\n"
+            f"nc: {len(KLASSEN)}\n"
+            f"names: {KLASSEN}\n", encoding="utf-8")
+        (arbeit / "LIESMICH.txt").write_text(_ANLEITUNG, encoding="utf-8")
+
+        ziel_zip = Path(ziel_zip)
+        ziel_zip.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(ziel_zip, "w", zipfile.ZIP_DEFLATED) as z:
+            for p in arbeit.rglob("*"):
+                if p.is_file():
+                    z.write(p, p.relative_to(arbeit))
+        shutil.rmtree(arbeit, ignore_errors=True)
+
+        return {"datei": str(ziel_zip), "training": zahl["train"],
+                "pruefung": zahl["val"], "ohne_tier": zahl["ohne_tier"],
+                "klassen": KLASSEN}
+
+
+_ANLEITUNG = """\
+Training des eigenen Erkennungsmodells
+======================================
+
+Dieser Datensatz liegt im YOLO-Format. Klassen:
+  0 = weisse_katze
+  1 = graue_katze
+  2 = mensch
+
+Bilder ohne Eintrag in der Label-Datei sind Gegenbeispiele (Gras, Moebel,
+leere Terrasse). Sie gehoeren dazu: Ohne sie meldet das Modell spaeter
+jeden Grasbusch als Katze.
+
+Vorbereitung auf dem Rechner mit der Grafikkarte
+------------------------------------------------
+  python -m venv venv
+  venv\\Scripts\\activate
+  pip install ultralytics
+
+Pruefen, ob die Grafikkarte genutzt wird:
+  python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+
+Steht dort False, die zur CUDA-Version passende torch-Fassung nachinstallieren,
+siehe pytorch.org. Ohne Grafikkarte dauert das Training ein Vielfaches.
+
+Training
+--------
+ZIP entpacken, dann im entpackten Ordner:
+
+  yolo detect train data=data.yaml model=yolo11n.pt epochs=120 imgsz=960 batch=8 patience=30
+
+Zu den Werten:
+  imgsz=960  hoeher als die uebliche 640, weil die Tiere im Bild klein sind.
+             Bei 640 verliert eine Katze auf der Terrasse zu viel Flaeche.
+  epochs=120 mit patience=30: bricht von selbst ab, wenn es nicht besser wird.
+  batch=8    passt auf eine GTX 1080 Ti mit 11 GB bei imgsz=960. Reicht der
+             Speicher nicht, auf 4 verringern.
+
+Zwei Grafikkarten nutzen:
+  yolo detect train data=data.yaml model=yolo11n.pt epochs=120 imgsz=960 batch=16 device=0,1
+
+Ergebnis beurteilen
+-------------------
+Nach dem Lauf steht in runs/detect/train/results.png der Verlauf, und die
+Zahlen erscheinen am Ende auf der Konsole. Aussagekraeftig ist mAP50 je
+Klasse: ueber 0,8 ist gut, unter 0,6 fehlen Daten – meist bei der Klasse
+mit den wenigsten Bildern oder bei den Nachtaufnahmen.
+
+Umwandeln fuer das Dashboard
+----------------------------
+  yolo export model=runs/detect/train/weights/best.pt format=onnx imgsz=960 opset=12
+
+Die entstandene best.onnx in den Ordner data/models des Dashboards legen,
+umbenannt nach eigenes.onnx, und in docker-compose.yml setzen:
+
+  - CAT_METHOD=modell
+  - CAT_MODELL=eigenes.onnx
+  - CAT_MODELL_GROESSE=960
+
+Danach Container neu bauen und starten. Die Filter fuer Gras, Moebel und
+Menschen werden dann nicht mehr gebraucht.
+
+Nachlegen
+---------
+Erkennt das Modell einen Fall nicht, dessen Clip im Dashboard behalten und
+weitere Bilder beschriften. Ein zweiter Trainingslauf mit mehr Daten kostet
+wieder etwa eine Stunde und bringt meist deutlich mehr als jede Nachjustage
+von Hand.
+"""
+
+
+class Vorbeschrifter:
+    """
+    Lässt ein lokales Vision-Modell die Kandidaten vorbeschriften.
+
+    Der Rahmen kommt weiterhin aus der Bewegungserkennung – der sitzt gut.
+    Das Modell beantwortet nur, was darin zu sehen ist. Dadurch genügt ein
+    einziger Durchlauf auf dem Rechner mit den Grafikkarten; danach läuft
+    im Dauerbetrieb wieder das kleine Modell auf der CPU.
+
+    Angesprochen wird die OpenAI-kompatible Schnittstelle von llama.cpp.
+    """
+
+    FRAGE = (
+        "Das Bild zeigt einen Ausschnitt aus einer Terrassen-Überwachungskamera, "
+        "aufgenommen aus etwa vier Metern Höhe mit Weitwinkel. Der markierte "
+        "Bereich ist vergrößert.\n\n"
+        "Welche dieser Möglichkeiten trifft zu?\n"
+        "  weiss  – eine überwiegend weiße Katze, meist mit dunklen Abzeichen "
+        "am Kopf und einem dunklen Fleck auf dem Rücken\n"
+        "  grau   – eine durchgehend graue oder dunkle Katze mit weißen Pfoten\n"
+        "  mensch – ein Mensch\n"
+        "  nichts – keines davon, etwa Gras, Laub, Gartenmöbel, Schatten, "
+        "leerer Boden\n\n"
+        "Bei Nachtaufnahmen ist das Bild schwarzweiß; die weiße Katze "
+        "erscheint dann sehr hell, die graue mittelgrau.\n\n"
+        "Antworte ausschließlich mit einem JSON-Objekt in genau dieser Form, "
+        "ohne weiteren Text:\n"
+        '{"klasse": "weiss|grau|mensch|nichts", "sicher": true oder false, '
+        '"begruendung": "wenige Worte"}'
+    )
+
+    NAME_ZU_NUMMER = {"weiss": 0, "grau": 1, "mensch": 2, "nichts": -1}
+
+    def __init__(self, adresse: str, modell: str, zeitlimit: int = 120):
+        self.adresse = adresse.rstrip("/")
+        self.modell = modell
+        self.zeitlimit = zeitlimit
+
+    def _bild_aufbereiten(self, bild, rahmen: Tuple[int, int, int, int]):
+        """
+        Macht aus Vollbild und Rahmen eine Vorlage für das Modell:
+        links der vergrößerte Ausschnitt, rechts das Gesamtbild mit
+        Markierung. Beides zusammen, weil der Ausschnitt allein oft
+        mehrdeutig ist und das Gesamtbild allein zu klein.
+        """
+        import cv2
+        import numpy as np
+
+        H, W = bild.shape[:2]
+        x, y, w, h = rahmen
+        rand = max(30, int(max(w, h) * 0.4))
+        x1, y1 = max(0, x - rand), max(0, y - rand)
+        x2, y2 = min(W, x + w + rand), min(H, y + h + rand)
+        teil = bild[y1:y2, x1:x2]
+        if teil.size == 0:
+            teil = bild.copy()
+
+        seite = 448
+        hoch = cv2.resize(teil, (seite, seite), interpolation=cv2.INTER_CUBIC)
+        gesamt = bild.copy()
+        cv2.rectangle(gesamt, (x, y), (x + w, y + h), (0, 0, 255), 4)
+        gesamt = cv2.resize(gesamt, (seite, int(seite * H / W)))
+        unterschied = seite - gesamt.shape[0]
+        if unterschied > 0:
+            gesamt = cv2.copyMakeBorder(gesamt, unterschied // 2,
+                                        unterschied - unterschied // 2, 0, 0,
+                                        cv2.BORDER_CONSTANT, value=(20, 20, 20))
+        else:
+            gesamt = gesamt[:seite]
+        return np.hstack([hoch, gesamt])
+
+    def fragen(self, bild, rahmen: Tuple[int, int, int, int]) -> Dict:
+        """Gibt {'klasse': int|None, 'sicher': bool, 'roh': str} zurück."""
+        try:
+            import base64
+            import cv2
+            import urllib.request
+        except ImportError as exc:
+            return {"klasse": None, "sicher": False, "fehler": str(exc)}
+
+        try:
+            vorlage = self._bild_aufbereiten(bild, rahmen)
+            ok, puffer = cv2.imencode(".jpg", vorlage,
+                                      [cv2.IMWRITE_JPEG_QUALITY, 90])
+            if not ok:
+                return {"klasse": None, "sicher": False, "fehler": "Bild"}
+            b64 = base64.b64encode(puffer.tobytes()).decode("ascii")
+
+            anfrage = {
+                "model": self.modell,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": self.FRAGE},
+                        {"type": "image_url",
+                         "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    ],
+                }],
+                "temperature": 0,
+                "max_tokens": 150,
+            }
+            daten = json.dumps(anfrage).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.adresse}/v1/chat/completions", data=daten,
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=self.zeitlimit) as ant:
+                antwort = json.loads(ant.read().decode("utf-8"))
+            text = antwort["choices"][0]["message"]["content"].strip()
+
+            # Das Modell hält sich nicht immer an die Form; der erste
+            # JSON-Block im Text genügt, sonst das bloße Schlüsselwort.
+            klasse, sicher = None, False
+            treffer = re.search(r"\{.*?\}", text, re.S)
+            if treffer:
+                try:
+                    j = json.loads(treffer.group(0))
+                    klasse = self.NAME_ZU_NUMMER.get(
+                        str(j.get("klasse", "")).strip().lower())
+                    sicher = bool(j.get("sicher"))
+                except json.JSONDecodeError:
+                    pass
+            if klasse is None:
+                for name, nummer in self.NAME_ZU_NUMMER.items():
+                    if re.search(rf"\b{name}\b", text, re.I):
+                        klasse = nummer
+                        break
+            return {"klasse": klasse, "sicher": sicher, "roh": text[:200]}
+        except Exception as exc:
+            return {"klasse": None, "sicher": False, "fehler": str(exc)}
