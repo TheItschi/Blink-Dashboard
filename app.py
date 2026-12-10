@@ -107,6 +107,10 @@ THUMB_CACHE_DIR = THUMB_CACHE_DIR_DEFAULT
 CAT_DETECTION      = os.environ.get("CAT_DETECTION", "1").strip() not in ("0", "false", "no")
 CAT_CONFIDENCE     = float(os.environ.get("CAT_CONFIDENCE", "0.35"))
 CAT_FRAMES         = int(os.environ.get("CAT_FRAMES", "5"))
+# Bildzerlegung: Ein kleines Tier geht beim Stauchen auf 640 Pixel unter.
+# "3x2" untersucht sechs überlappende Felder zusätzlich zum ganzen Bild,
+# "aus" nur das ganze Bild (schneller, erkennt aber nur große Tiere).
+CAT_TILES          = os.environ.get("CAT_TILES", "3x2")
 CAT_SAVE_CROPS     = os.environ.get("CAT_SAVE_CROPS", "1").strip() not in ("0", "false", "no")
 CAT_CAMERAS        = [c.strip() for c in os.environ.get("CAT_CAMERAS", "").split(",") if c.strip()]
 # Takt der Analyse-Schleife; bewusst getrennt vom Video-Poll, damit dessen
@@ -625,6 +629,7 @@ async def analyze_new_clips(max_clips: int = None) -> int:
                     data, CAT_FRAMES,
                     CROPS_DIR if CAT_SAVE_CROPS else None,
                     f"{camera.replace(' ', '_')}_{clip_id}",
+                    CAT_TILES,
                 )
 
             result["camera"] = camera
@@ -1464,7 +1469,8 @@ async def api_cats_test(clip_id: Optional[int] = None, nr: int = 1,
             _cat_detector.confidence = schwelle
             async with _cat_lock:
                 r = await asyncio.to_thread(
-                    _cat_detector.analyze_video, data, frames, None, ""
+                    _cat_detector.analyze_video, data, frames, None, "",
+                    CAT_TILES,
                 )
             versuche[f"{schwelle:.2f}"] = {
                 "katzen": r.get("cats", 0),
@@ -1491,7 +1497,7 @@ async def api_cats_test(clip_id: Optional[int] = None, nr: int = 1,
                 n = 0
                 for fr in (frame, frame2):
                     if fr is not None:
-                        n = max(n, len(_cat_detector.detect_in_image(fr, want_class=cls)))
+                        n = max(n, len(_cat_detector.detect_tiled(fr, want_class=cls)))
                 gegenprobe[name] = n
             if frame is not None:
                 gegenprobe["bildgroesse"] = f"{frame.shape[1]}x{frame.shape[0]}"
@@ -1547,7 +1553,7 @@ def _clip_waehlen(clip_id: Optional[int], nr: int, kamera: str):
 @app.get("/api/cats/frames")
 async def api_cats_frames(clip_id: Optional[int] = None, nr: int = 1,
                           kamera: str = "", sync: str = "", frames: int = 9,
-                          schwelle: float = 0.10):
+                          schwelle: float = 0.10, felder: str = ""):
     """
     Gibt die untersuchten Bilder eines Clips als ein JPEG zurück – als
     Raster, mit allen gefundenen Objekten beschriftet. Damit lässt sich
@@ -1566,6 +1572,8 @@ async def api_cats_frames(clip_id: Optional[int] = None, nr: int = 1,
     data = await _fetch_clip_bytes(sync_module, item)
     if not data:
         raise HTTPException(status_code=502, detail="Clip konnte nicht geladen werden")
+
+    aufteilung = felder or CAT_TILES
 
     def _bauen() -> bytes:
         import tempfile, cv2, numpy as np, math
@@ -1589,8 +1597,17 @@ async def api_cats_frames(clip_id: Optional[int] = None, nr: int = 1,
                 if i % step == 0:
                     n += 1
                     for cls, name in klassen.items():
-                        for conf, x1, y1, x2, y2 in _cat_detector.detect_in_image(
-                                fr, want_class=cls):
+                        if aufteilung and aufteilung.lower() not in ("aus", "off", "0"):
+                            try:
+                                sp, _, ze = aufteilung.lower().partition("x")
+                                treffer = _cat_detector.detect_tiled(
+                                    fr, want_class=cls,
+                                    spalten=int(sp), zeilen=int(ze))
+                            except (ValueError, TypeError):
+                                treffer = _cat_detector.detect_tiled(fr, want_class=cls)
+                        else:
+                            treffer = _cat_detector.detect_in_image(fr, want_class=cls)
+                        for conf, x1, y1, x2, y2 in treffer:
                             farbe = (0, 220, 0) if cls == 15 else (0, 160, 255)
                             cv2.rectangle(fr, (x1, y1), (x2, y2), farbe, 3)
                             cv2.putText(fr, f"{name} {conf:.2f}", (x1, max(18, y1 - 8)),

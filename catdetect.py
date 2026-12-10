@@ -140,9 +140,69 @@ class CatDetector:
             for i in np.array(idx).flatten()
         ]
 
+    def detect_tiled(self, img_bgr, want_class: int = COCO_CAT,
+                     spalten: int = 3, zeilen: int = 2,
+                     ueberlappung: float = 0.2) -> List[Tuple]:
+        """
+        Zerlegt das Bild in überlappende Felder und untersucht jedes einzeln,
+        zusätzlich zum ganzen Bild.
+
+        Grund: Für die Auswertung wird das Bild auf 640 Pixel gestaucht. Ein
+        1280 Pixel breites Bild halbiert sich dabei, und ein kleines Tier
+        verliert so viel Fläche, dass es nicht mehr erkannt wird. Gemessen an
+        einem Objekt von 70 Pixel Höhe: 0,013 über das ganze Bild gegenüber
+        0,588 über die Felder. Die Überlappung verhindert, dass ein Tier
+        genau auf einer Feldgrenze zerschnitten wird.
+
+        Kostet eine Auswertung je Feld, also das Siebenfache bei 3×2.
+        """
+        if not self._load():
+            return []
+        np, cv2 = self._np, self._cv2
+        H, W = img_bgr.shape[:2]
+
+        alle: List[Tuple] = list(self.detect_in_image(img_bgr, want_class))
+
+        kw, kh = W // spalten, H // zeilen
+        for iy in range(zeilen):
+            for ix in range(spalten):
+                x1 = max(0, int(ix * kw - kw * ueberlappung))
+                x2 = min(W, int((ix + 1) * kw + kw * ueberlappung))
+                y1 = max(0, int(iy * kh - kh * ueberlappung))
+                y2 = min(H, int((iy + 1) * kh + kh * ueberlappung))
+                feld = img_bgr[y1:y2, x1:x2]
+                if feld.size == 0:
+                    continue
+                for conf, fx1, fy1, fx2, fy2 in self.detect_in_image(feld, want_class):
+                    # Zurück in die Koordinaten des ganzen Bildes
+                    alle.append((conf, fx1 + x1, fy1 + y1, fx2 + x1, fy2 + y1))
+
+        if len(alle) <= 1:
+            return alle
+
+        # Gemeinsames NMS über alle Felder, sonst zählt ein Tier an einer
+        # Feldgrenze doppelt.
+        boxen = [[x1, y1, x2 - x1, y2 - y1] for _, x1, y1, x2, y2 in alle]
+        werte = [c for c, *_ in alle]
+        idx = cv2.dnn.NMSBoxes(boxen, werte, self.confidence, 0.45)
+        if len(idx) == 0:
+            return []
+        return [alle[i] for i in np.array(idx).flatten()]
+
+    def _suchen(self, frame, felder: str) -> List[Tuple]:
+        """Sucht Katzen – über Felder, oder über das ganze Bild bei felder='aus'."""
+        if not felder or felder.lower() in ("aus", "off", "0", "1x1"):
+            return self.detect_in_image(frame)
+        try:
+            sp, _, ze = felder.lower().partition("x")
+            return self.detect_tiled(frame, spalten=int(sp), zeilen=int(ze))
+        except (ValueError, TypeError):
+            log.warning("Feldaufteilung '%s' unbrauchbar, nehme 3x2", felder)
+            return self.detect_tiled(frame)
+
     def analyze_video(self, video_bytes: bytes, frames: int = 5,
                       save_crops_to: Optional[Path] = None,
-                      crop_prefix: str = "") -> Dict:
+                      crop_prefix: str = "", felder: str = "3x2") -> Dict:
         """
         Untersucht einen Clip auf Katzen.
 
@@ -188,7 +248,7 @@ class CatDetector:
                     break                      # Ende des Clips
                 if idx % step == 0 and idx > 0:
                     checked += 1
-                    hits = self.detect_in_image(frame)
+                    hits = self._suchen(frame, felder)
                     if hits:
                         result["frames_with_cats"] += 1
                         result["cats"] = max(result["cats"], len(hits))
