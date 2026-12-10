@@ -4,7 +4,7 @@ Lokale Web-Oberfläche für Blink-Kameras mit Sync Module 2 (lokaler USB-Speiche
 Clips werden nach Aktualität sortiert angezeigt, lassen sich im Browser abspielen,
 herunterladen und löschen.
 
-![Lizenz](https://img.shields.io/badge/license-MIT-blue.svg)
+![Lizenz](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)
 
 ---
@@ -65,6 +65,7 @@ wird die Sitzung lokal gespeichert; der Token wird danach automatisch erneuert.
 | Bewegungserkennung | Pro Kamera ein-/ausschaltbar |
 | Kamera-Status | Batteriespannung und WLAN-Stärke |
 | Automatik | Clips und Status werden alle 60 Sekunden abgeglichen, mit Countdown |
+| Katzenerkennung | Prüft neue Clips auf Katzen und meldet Funde an Domoticz |
 | Mobil | Responsives Layout für Smartphone-Browser |
 
 ---
@@ -99,10 +100,57 @@ ist das UTC.
 
 ---
 
+## Katzenerkennung
+
+Jeder neue Clip wird darauf geprüft, ob Katzen darauf zu sehen sind. Erkannte
+Clips bekommen im Dashboard einen Marker, und Domoticz wird benachrichtigt —
+gedacht für die Frage „will jemand rein?".
+
+Gesteuert über Umgebungsvariablen in `docker-compose.yml`:
+
+| Variable | Standard | Bedeutung |
+|---|---|---|
+| `CAT_DETECTION` | `1` | `0` schaltet die Erkennung ab |
+| `CAT_CAMERAS` | *(leer)* | Nur diese Kameras auswerten, kommagetrennt |
+| `CAT_CONFIDENCE` | `0.35` | Schwelle 0–1; niedriger = empfindlicher |
+| `CAT_FRAMES` | `5` | Geprüfte Bilder je Clip |
+| `CAT_SAVE_CROPS` | `1` | Ausschnitte erkannter Tiere sichern |
+| `DOMOTICZ_URL` | *(leer)* | z. B. `http://192.168.1.100:8080` |
+| `DOMOTICZ_CAT_IDX` | *(leer)* | IDX eines virtuellen Schalters |
+| `DOMOTICZ_TEXT_IDX` | *(leer)* | Optional: Text-Gerät für Details |
+
+**Einrichtung in Domoticz:** Einen virtuellen Schalter anlegen und dessen IDX
+eintragen. Bei einer Sichtung wird er eingeschaltet; zum automatischen
+Zurückfallen am Gerät die Option *Off Delay* setzen. Ein zusätzliches
+Text-Gerät erhält Details der Form `2 Katzen · Terrasse von links · 14:32`.
+
+**Warum mehrere Bilder je Clip:** Die Aufnahme startet mit der Bewegung — im
+ersten Bild ist das Tier oft noch am Rand oder gar nicht zu sehen.
+
+**Schnittstellen:**
+
+```
+GET  /api/cats          letzte Sichtungen als JSON
+POST /api/cats/rescan   noch nicht untersuchte Clips sofort prüfen
+```
+
+**Ressourcen:** Die Erkennung läuft auf der CPU, rund 50 ms je Bild, also etwa
+0,3 s je Clip. Es kommt ein YOLO-Modell im ONNX-Format zum Einsatz; auf
+PyTorch wird bewusst verzichtet, das spart etwa 2,8 GB im Image. Das Modell
+(11 MB) wird beim ersten Start nach `data/models/` geladen.
+
+**Ausschnitte als Trainingsmaterial:** Mit `CAT_SAVE_CROPS=1` landet von jedem
+Fund der beste Ausschnitt in `data/cat_crops/`. Wer später die einzelnen Tiere
+unterscheiden will, hat damit bereits sortierbares Material, ohne eine einzige
+Aufnahme extra dafür gemacht zu haben.
+
+---
+
 ## Projektstruktur
 
 ```
 app.py               FastAPI-Backend, Blink-Anbindung, Medien-Proxy
+catdetect.py         Katzenerkennung (YOLO/ONNX) und Domoticz-Meldung
 login.html           Anmeldung und 2FA
 dashboard.html       Clip-Übersicht
 favicon.svg
@@ -152,4 +200,8 @@ betreiben und nicht ungeschützt ins Internet stellen.
 
 ## Lizenz
 
-[MIT](LICENSE) — © 2026 Yavuz Icsezer
+[AGPL-3.0](LICENSE) — © 2026 Yavuz Icsezer
+
+Die Katzenerkennung nutzt YOLO-Modellgewichte von Ultralytics, die unter
+AGPL-3.0 stehen; das Modell wird zur Laufzeit geladen und ist nicht Teil
+dieses Repositorys.

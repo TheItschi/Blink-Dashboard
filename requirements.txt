@@ -5,3 +5,9 @@ fastapi>=0.111.0
 uvicorn[standard]>=0.29.0
 jinja2>=3.1.4
 python-multipart>=0.0.9
+
+# Katzenerkennung – YOLO über ONNX, bewusst ohne PyTorch
+# (onnxruntime + opencv ≈ 120 MB statt ≈ 3 GB mit torch/ultralytics)
+onnxruntime>=1.17.0
+opencv-python-headless>=4.9.0
+numpy>=1.24.0

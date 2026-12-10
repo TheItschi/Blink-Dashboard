@@ -331,6 +331,17 @@
     border-radius: 4px; padding: 2px 6px;
   }
 
+  /* Katzen-Marker */
+  .cat-badge {
+    position: absolute; top: 8px; left: 8px;
+    background: rgba(34,197,94,.92);
+    color: #fff; font-size: .68rem; font-weight: 700;
+    border-radius: 20px; padding: 3px 9px 3px 7px;
+    display: flex; align-items: center; gap: .3rem;
+    box-shadow: 0 2px 8px rgba(0,0,0,.35);
+  }
+  .cat-badge svg { width: 13px; height: 13px; fill: #fff; flex-shrink: 0; }
+
   /* ── Empty State ── */
   .empty {
     grid-column: 1 / -1;
@@ -547,6 +558,12 @@
             </div>
             {% if loop.index <= 3 %}
             <div class="ribbon">Neu</div>
+            {% endif %}
+            {% if v._cats %}
+            <div class="cat-badge" title="Katzenerkennung">
+              <svg viewBox="0 0 24 24"><path d="M12 2a9 9 0 0 1 9 9v7a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3v-7a9 9 0 0 1 9-9zm-5.2 4.1L5.2 3.3a.6.6 0 0 0-1.1.3v4.2a9.1 9.1 0 0 1 2.7-1.7zm10.4 0a9.1 9.1 0 0 1 2.7 1.7V3.6a.6.6 0 0 0-1.1-.3l-1.6 2.8zM9 12a1 1 0 1 1 0-2 1 1 0 0 1 0 2zm6 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2zm-3 5c-1.5 0-2.5-.8-2.5-1.5S10.5 14 12 14s2.5.8 2.5 1.5S13.5 17 12 17z"/></svg>
+              {{ v._cats }}
+            </div>
             {% endif %}
           </div>
           <div class="card-body">

@@ -12,4 +12,24 @@ services:
       # Zeitzone für die Anzeige der Aufnahmezeiten (Blink liefert UTC).
       # Auf die eigene Zone anpassen, z.B. Europe/Vienna, America/New_York.
       - TZ=Europe/Berlin
+
+      # ── Katzenerkennung ──────────────────────────────────
+      # Untersucht neue Clips auf Katzen. CAT_DETECTION=0 schaltet sie ab.
+      - CAT_DETECTION=1
+      # Nur diese Kameras auswerten (leer = alle), kommagetrennt:
+      # - CAT_CAMERAS=Terrasse von links,Terrasse von rechts
+      # Erkennungsschwelle 0..1 – niedriger = empfindlicher, mehr Fehlalarme
+      - CAT_CONFIDENCE=0.35
+      # Ausschnitte erkannter Katzen sichern (Trainingsmaterial für später)
+      - CAT_SAVE_CROPS=1
+
+      # ── Meldung an Domoticz (optional) ───────────────────
+      # Virtuellen Schalter anlegen und dessen IDX eintragen.
+      # Zum automatischen Ausschalten am Gerät "Off Delay" setzen.
+      # - DOMOTICZ_URL=http://192.168.1.100:8080
+      # - DOMOTICZ_CAT_IDX=1234
+      # Optional ein Text-Gerät für Details (Anzahl, Kamera, Uhrzeit):
+      # - DOMOTICZ_TEXT_IDX=1235
+      # - DOMOTICZ_USER=
+      # - DOMOTICZ_PASSWORD=
     restart: unless-stopped

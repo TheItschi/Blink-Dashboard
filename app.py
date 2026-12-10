@@ -100,6 +100,54 @@ THUMB_CACHE_SECONDS = 300  # Auffrisch-Intervall für das gespeicherte Fallback-
 THUMB_CACHE_DIR = THUMB_CACHE_DIR_DEFAULT
 
 # ──────────────────────────────────────────────
+#  Katzenerkennung (optional)
+# ──────────────────────────────────────────────
+# Untersucht neue Clips darauf, ob Katzen zu sehen sind, und meldet das
+# an Domoticz. Abschaltbar über CAT_DETECTION=0.
+CAT_DETECTION      = os.environ.get("CAT_DETECTION", "1").strip() not in ("0", "false", "no")
+CAT_CONFIDENCE     = float(os.environ.get("CAT_CONFIDENCE", "0.35"))
+CAT_FRAMES         = int(os.environ.get("CAT_FRAMES", "5"))
+CAT_SAVE_CROPS     = os.environ.get("CAT_SAVE_CROPS", "1").strip() not in ("0", "false", "no")
+CAT_CAMERAS        = [c.strip() for c in os.environ.get("CAT_CAMERAS", "").split(",") if c.strip()]
+
+DOMOTICZ_URL       = os.environ.get("DOMOTICZ_URL", "").strip()
+DOMOTICZ_CAT_IDX   = os.environ.get("DOMOTICZ_CAT_IDX", "").strip()
+DOMOTICZ_TEXT_IDX  = os.environ.get("DOMOTICZ_TEXT_IDX", "").strip()
+DOMOTICZ_USER      = os.environ.get("DOMOTICZ_USER", "").strip()
+DOMOTICZ_PASSWORD  = os.environ.get("DOMOTICZ_PASSWORD", "").strip()
+
+MODELS_DIR = DATA_DIR / "models"
+CROPS_DIR  = DATA_DIR / "cat_crops"
+
+_cat_detector = None
+_cat_store    = None
+_cat_notifier = None
+_cat_lock     = asyncio.Lock()   # Inferenz serialisieren (CPU-gebunden)
+
+
+def _init_cat_detection() -> None:
+    """Richtet Erkennung, Ergebnisspeicher und Domoticz-Meldung ein."""
+    global _cat_detector, _cat_store, _cat_notifier
+    if not CAT_DETECTION:
+        log.info("Katzenerkennung ist abgeschaltet (CAT_DETECTION=0).")
+        return
+    try:
+        from catdetect import CatDetector, DetectionStore, DomoticzNotifier
+        _cat_detector = CatDetector(MODELS_DIR, confidence=CAT_CONFIDENCE)
+        _cat_store    = DetectionStore(DATA_DIR / "cat_detections.json")
+        _cat_notifier = DomoticzNotifier(
+            DOMOTICZ_URL, DOMOTICZ_CAT_IDX, DOMOTICZ_TEXT_IDX,
+            DOMOTICZ_USER, DOMOTICZ_PASSWORD,
+        )
+        if _cat_notifier.enabled:
+            log.info("Katzenerkennung aktiv, meldet an Domoticz (%s).", DOMOTICZ_URL)
+        else:
+            log.info("Katzenerkennung aktiv, ohne Domoticz-Meldung.")
+    except Exception as exc:
+        log.error("Katzenerkennung konnte nicht eingerichtet werden: %s", exc)
+        _cat_detector = None
+
+# ──────────────────────────────────────────────
 #  FastAPI-App
 # ──────────────────────────────────────────────
 app = FastAPI(title="Blink Dashboard")
@@ -487,6 +535,83 @@ def thumb_proxy_url(thumb_path: str) -> str:
 _poll_task: Optional[asyncio.Task] = None
 
 
+async def _fetch_clip_bytes(sync_module, item) -> Optional[bytes]:
+    """Lädt einen Clip vom Sync Module herunter."""
+    from blinkpy.api import http_get
+    try:
+        await item.prepare_download(_blink)
+    except Exception as exc:
+        log.debug("prepare_download für Clip %s: %s", item.id, exc)
+    manifest_id = sync_module._local_storage.get("last_manifest_id")
+    url = _blink.urls.base_url + item.url(manifest_id)
+    response = await http_get(_blink, url, stream=False, json=False)
+    if response is None or response.status != 200:
+        return None
+    return await response.read()
+
+
+async def analyze_new_clips(max_clips: int = 10) -> int:
+    """
+    Untersucht noch nicht analysierte Clips auf Katzen und meldet Funde
+    an Domoticz. Gibt die Zahl der neu analysierten Clips zurück.
+
+    Läuft im Hintergrund-Poll, nicht beim Seitenaufruf: Der Clip muss
+    heruntergeladen werden, das soll keine Anfrage blockieren.
+    """
+    if _cat_detector is None or _blink is None:
+        return 0
+
+    analyzed = 0
+    for v in _video_cache:
+        if analyzed >= max_clips:
+            break
+        clip_id = v.get("_clip_id")
+        if clip_id is None or _cat_store.has(clip_id):
+            continue
+        camera = v.get("device_name", "?")
+        if CAT_CAMERAS and camera not in CAT_CAMERAS:
+            continue   # nur ausgewählte Kameras auswerten
+
+        sync_module = _blink.sync.get(v.get("_sync_name", ""))
+        item = v.get("_item")
+        if sync_module is None or item is None:
+            continue
+
+        try:
+            data = await _fetch_clip_bytes(sync_module, item)
+            if not data:
+                continue
+
+            # Inferenz ist CPU-gebunden: serialisieren und in einen Thread
+            # auslagern, damit der Webserver antwortfähig bleibt.
+            async with _cat_lock:
+                result = await asyncio.to_thread(
+                    _cat_detector.analyze_video,
+                    data, CAT_FRAMES,
+                    CROPS_DIR if CAT_SAVE_CROPS else None,
+                    f"{camera.replace(' ', '_')}_{clip_id}",
+                )
+
+            result["camera"] = camera
+            result["created_at"] = v.get("_ts_display", "")
+            _cat_store.put(clip_id, result)
+            analyzed += 1
+
+            if result.get("cats", 0) > 0:
+                log.info("Clip %s (%s): %d Katze(n), Konfidenz %.2f",
+                         clip_id, camera, result["cats"], result.get("confidence", 0))
+                if _cat_notifier is not None:
+                    await _cat_notifier.notify(
+                        result["cats"], camera, result.get("created_at", "")
+                    )
+        except Exception as exc:
+            log.warning("Analyse von Clip %s fehlgeschlagen: %s", clip_id, exc)
+
+    if analyzed:
+        log.info("Katzenerkennung: %d neue Clips untersucht.", analyzed)
+    return analyzed
+
+
 async def _background_poll_loop():
     """Aktualisiert das Video-Manifest periodisch im Hintergrund (Polling statt Push,
     da Blink keine öffentlich nutzbare Push-Notification-API anbietet)."""
@@ -507,6 +632,10 @@ async def _background_poll_loop():
                 _last_refresh = None  # Cache invalidieren, erzwingt echten Refresh
                 count = len(await fetch_videos())
                 log.info("Hintergrund-Refresh: %d Videos.", count)
+
+                # Neue Clips auf Katzen untersuchen
+                if _cat_detector is not None:
+                    await analyze_new_clips()
         except Exception as exc:
             log.warning("Hintergrund-Refresh fehlgeschlagen: %s", exc)
             await handle_possible_auth_error(exc)
@@ -515,6 +644,7 @@ async def _background_poll_loop():
 @app.on_event("startup")
 async def on_startup():
     global _poll_task
+    _init_cat_detection()
     await try_restore_session()
     _poll_task = asyncio.create_task(_background_poll_loop())
 
@@ -618,6 +748,12 @@ async def dashboard(request: Request, days: int = 30):
             cam_safe = urllib.parse.quote(v.get("device_name", "kamera"))
             ts_safe  = v.get("_ts_display", "")[:10].replace(".", "-")
             v["_download_url"] = f"/proxy/download?path={urllib.parse.quote(v.get('media', ''))}&filename={cam_safe}_{ts_safe}.mp4"
+
+    # Erkennungsergebnis an die Kacheln hängen
+    if _cat_store is not None:
+        for v in videos:
+            det = _cat_store.get(v.get("_clip_id"))
+            v["_cats"] = det.get("cats", 0) if det else None   # None = noch nicht untersucht
 
     return templates.TemplateResponse(
         request=request,
@@ -1086,6 +1222,45 @@ async def api_delete_all_videos():
     }
     _delete_task = asyncio.create_task(_delete_all_worker())
     return JSONResponse({"ok": True, "started": True})
+
+
+@app.get("/api/cats")
+async def api_cats(limit: int = 20):
+    """
+    Letzte Katzensichtungen. Praktisch zum Abfragen aus Domoticz oder
+    anderen Systemen, unabhängig von der Push-Meldung.
+    """
+    if _cat_store is None:
+        return JSONResponse({"enabled": False, "detections": []})
+
+    out = []
+    for v in _video_cache[:limit]:
+        det = _cat_store.get(v.get("_clip_id"))
+        if det and det.get("cats", 0) > 0:
+            out.append({
+                "clip_id":    v.get("_clip_id"),
+                "camera":     det.get("camera", v.get("device_name")),
+                "cats":       det["cats"],
+                "confidence": det.get("confidence", 0),
+                "created_at": det.get("created_at", v.get("_ts_display")),
+            })
+
+    latest = out[0] if out else None
+    return JSONResponse({
+        "enabled": True,
+        "model_ready": bool(_cat_detector and _cat_detector.available),
+        "latest": latest,
+        "detections": out,
+    })
+
+
+@app.post("/api/cats/rescan")
+async def api_cats_rescan():
+    """Noch nicht untersuchte Clips sofort analysieren."""
+    if _cat_detector is None:
+        raise HTTPException(status_code=404, detail="Katzenerkennung ist abgeschaltet")
+    n = await analyze_new_clips(max_clips=25)
+    return JSONResponse({"ok": True, "analyzed": n})
 
 
 @app.get("/api/videos/delete-status")

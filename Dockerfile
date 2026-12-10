@@ -14,6 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # App-Dateien kopieren
 COPY app.py .
+COPY catdetect.py .
 COPY login.html .
 COPY dashboard.html .
 COPY favicon.svg .
