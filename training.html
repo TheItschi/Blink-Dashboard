@@ -107,6 +107,7 @@ function standZeigen(s) {
     `<span>Kandidaten <b>${s.gesamt||0}</b></span>` +
     `<span>vorbeschriftet <b>${s.vorbeschriftet||0}</b></span>` +
     `<span>geprüft <b>${s.geprueft||0}</b></span>` +
+    (s.uebersprungen ? `<span>übersprungen <b>${s.uebersprungen}</b></span>` : '') +
     `<span>weiß <b>${k["weiße Katze"]||0}</b></span>` +
     `<span>grau <b>${k["graue Katze"]||0}</b></span>` +
     `<span>Nacht <b>${s.nachtaufnahmen_beschriftet||0}</b></span>`;
@@ -164,10 +165,14 @@ async function naechster() {
       <button data-k="1"><kbd>2</kbd>graue Katze</button>
       <button data-k="2"><kbd>3</kbd>Mensch</button>
       <button data-k="-1"><kbd>0</kbd>nichts</button>
+      <button data-k="-2" title="Kommt nicht in den Datensatz"><kbd>S</kbd>überspringen</button>
       <button data-k="uebernehmen" class="haupt"><kbd>⏎</kbd>Vorschlag übernehmen</button>
     </div>
-    <p class="hinweis">Rahmen mit der Maus verschieben, an der Ecke ziehen zum Ändern.
-       Der Rahmen zählt nur, wenn eine Katze oder ein Mensch darauf ist.</p>`;
+    <p class="hinweis">Rahmen mit der Maus verschieben, an der Ecke ziehen zum Ändern –
+       das Tier eng umschließen, nicht großzügig Pflaster drumherum.
+       <b>Überspringen</b>, wenn zwei Tiere im Bild sind: Ein einzelner Rahmen
+       kann sie nicht beide fassen, und eines wegzulassen würde dem Modell
+       beibringen, es zu übersehen.</p>`;
 
   const bild = document.getElementById('bild');
   bild.onload = () => {
@@ -248,6 +253,7 @@ document.addEventListener('keydown', e => {
   else if (e.key === '2') senden(1);
   else if (e.key === '3') senden(2);
   else if (e.key === '0') senden(-1);
+  else if (e.key === 's' || e.key === 'S') senden(-2);
   else if (e.key === 'Enter') senden(aktuell.vorschlag);
 });
 

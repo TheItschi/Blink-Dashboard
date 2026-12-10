@@ -182,8 +182,14 @@ class Trainingsdaten:
     def beschriften(self, kennung: str, klasse: Optional[int],
                     rahmen: Optional[List[int]] = None) -> bool:
         """
-        klasse: 0..2 nach KLASSEN, oder -1 für „nichts drauf“ (taugt als
-        Gegenbeispiel), oder None zum Zurücksetzen.
+        klasse: 0..2 nach KLASSEN; -1 für „nichts drauf“ (taugt als
+        Gegenbeispiel); -2 für „überspringen“; None setzt zurück.
+
+        Übersprungen wird, was sich nicht mit einem einzigen Rahmen
+        beschreiben lässt – vor allem zwei Tiere in einem Bild. Eines davon
+        wegzulassen wäre schlimmer, als das Bild auszulassen: Das Modell
+        lernte dann, dass an dieser Stelle nichts ist, und würde die zweite
+        Katze künftig übersehen.
         """
         if kennung not in self._daten:
             return False
@@ -196,7 +202,10 @@ class Trainingsdaten:
 
     def stand(self) -> Dict:
         gesamt = len(self._daten)
-        fertig = [v for v in self._daten.values() if v.get("klasse") is not None]
+        fertig = [v for v in self._daten.values()
+                  if v.get("klasse") is not None and v.get("klasse") != -2]
+        uebersprungen = sum(1 for v in self._daten.values()
+                            if v.get("klasse") == -2)
         vorbeschriftet = sum(1 for v in self._daten.values()
                              if v.get("auto") is not None)
         geprueft = sum(1 for v in self._daten.values() if v.get("geprueft"))
@@ -205,7 +214,12 @@ class Trainingsdaten:
         je_klasse: Dict[str, int] = {}
         for v in fertig:
             k = v["klasse"]
-            name = "nichts" if k == -1 else KLASSEN_ANZEIGE.get(k, str(k))
+            if k == -1:
+                name = "nichts"
+            elif k == -2:
+                continue
+            else:
+                name = KLASSEN_ANZEIGE.get(k, str(k))
             je_klasse[name] = je_klasse.get(name, 0) + 1
         nacht_fertig = sum(1 for v in fertig if v.get("nacht"))
         return {
@@ -214,6 +228,7 @@ class Trainingsdaten:
             "geprueft": geprueft,
             "davon_korrigiert": korrigiert,
             "beschriftet": len(fertig),
+            "uebersprungen": uebersprungen,
             "offen": gesamt - len(fertig),
             "je_klasse": je_klasse,
             "nachtaufnahmen_beschriftet": nacht_fertig,
@@ -250,7 +265,7 @@ class Trainingsdaten:
             return {"fehler": "OpenCV fehlt"}
 
         fertig = [(k, v) for k, v in self._daten.items()
-                  if v.get("klasse") is not None]
+                  if v.get("klasse") is not None and v.get("klasse") != -2]
         if not fertig:
             return {"fehler": "Nichts beschriftet"}
 
