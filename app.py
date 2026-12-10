@@ -445,8 +445,13 @@ async def fetch_videos(days: int = 30) -> List[Dict]:
                 if not cache_file.exists() or (datetime.now(timezone.utc).timestamp() - cache_file.stat().st_mtime) > THUMB_CACHE_SECONDS:
                     try:
                         # Konfiguration frisch holen, damit cam_obj.thumbnail den
-                        # aktuellen ts-Zeitstempel enthält
-                        info = await sync.get_camera_info(cam_obj.camera_id)
+                        # aktuellen ts-Zeitstempel enthält.
+                        # unique_info mitgeben: Minis und Doorbells haben keinen
+                        # /config-Endpunkt, ihre Daten stehen im Homescreen.
+                        info = await sync.get_camera_info(
+                            cam_obj.camera_id,
+                            unique_info=sync.get_unique_info(cam_name),
+                        )
                         if info:
                             await cam_obj.update(info, force_cache=True, expire_clips=False)
                         if cam_obj.thumbnail:
@@ -845,7 +850,12 @@ async def api_status():
                 # sofort erkannt werden.
                 camera_info = None
                 try:
-                    camera_info = await sync.get_camera_info(cam.camera_id)
+                    # unique_info mitgeben: Minis und Doorbells haben keinen
+                    # /config-Endpunkt, ihre Daten stehen im Homescreen.
+                    camera_info = await sync.get_camera_info(
+                        cam.camera_id,
+                        unique_info=sync.get_unique_info(cam_name),
+                    )
                     if camera_info:
                         await cam.update(camera_info, force_cache=True, expire_clips=False)
                 except Exception as exc:
