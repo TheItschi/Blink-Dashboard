@@ -398,3 +398,222 @@ class DetectionStore:
         """Alle Ergebnisse verwerfen – nach einer Änderung an der Erkennung."""
         self._data = {}
         self._save()
+
+
+# ──────────────────────────────────────────────
+#  Bewegungsbasierte Erkennung
+# ──────────────────────────────────────────────
+
+class MotionDetector:
+    """
+    Findet Tiere darüber, was sich im Clip bewegt, statt danach, wonach es
+    aussieht.
+
+    Hintergrund: Ein auf Alltagsfotos trainiertes Netz erkennt eine Katze
+    aus vier Metern Höhe, im Fischauge und nachts im Infrarotbild nicht –
+    gemessen an acht echten Aufnahmen blieb es unter 0,2, nachts bei null.
+    Die Kamera zeichnet ohnehin nur bei Bewegung auf, und innerhalb eines
+    Clips ist alles unverändert außer dem, was sich bewegt. Das lässt sich
+    zuverlässig finden, unabhängig von Perspektive und Tageszeit.
+
+    Unterschieden wird dann über die Größe: Ein Mensch auf der Terrasse ist
+    im Bild mehrere hundert Pixel hoch, eine Katze wenige Dutzend.
+    """
+
+    def __init__(self, min_flaeche: int = 500, max_flaeche: int = 20000,
+                 max_hoehe: int = 170, min_bodenanteil: float = 0.30,
+                 min_frames: int = 3, schwelle: int = 25,
+                 min_strecke: int = 45, min_fuellung: float = 0.40,
+                 max_unruhe: float = 0.12):
+        self.min_flaeche = min_flaeche        # darunter: Rauschen, Blätter
+        self.max_flaeche = max_flaeche        # darüber: Mensch
+        self.max_hoehe = max_hoehe            # darüber: Mensch
+        self.min_bodenanteil = min_bodenanteil  # oberer Bildteil = Garten/Himmel
+        self.min_frames = min_frames          # in so vielen Bildern gesehen
+        self.schwelle = schwelle              # Helligkeitsunterschied
+        # Ein Tier legt Strecke zurück, wehendes Gras schwingt hin und her
+        # und kehrt an seinen Platz zurück. Ohne dieses Maß wird jeder
+        # Grasbusch im Wind gemeldet.
+        self.min_strecke = min_strecke
+        # Ein Tier ist eine zusammenhängende Masse, Zweige sind spillerig.
+        self.min_fuellung = min_fuellung
+        # Bei Regen, Schneefall, Lichtwechsel oder wackelnder Kamera ist das
+        # ganze Bild in Bewegung, nicht nur ein Fleck. Solche Bilder taugen
+        # nicht zur Aussage und werden übersprungen.
+        self.max_unruhe = max_unruhe
+
+    def analyze_video(self, video_bytes: bytes, max_frames: int = 40,
+                      save_crops_to: Optional[Path] = None,
+                      crop_prefix: str = "") -> Dict:
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            return {"cats": 0, "confidence": 0.0, "frames_with_cats": 0,
+                    "error": "OpenCV fehlt"}
+
+        import tempfile
+        ergebnis = {"cats": 0, "confidence": 0.0, "frames_with_cats": 0,
+                    "frames_checked": 0, "verfahren": "bewegung"}
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+                f.write(video_bytes)
+                tmp = f.name
+
+            cap = cv2.VideoCapture(tmp)
+            bilder = []
+            while len(bilder) < max_frames:
+                ok, fr = cap.read()
+                if not ok or fr is None:
+                    break
+                bilder.append(fr)
+            cap.release()
+
+            if len(bilder) < 3:
+                ergebnis["error"] = f"nur {len(bilder)} Bilder im Clip"
+                return ergebnis
+            ergebnis["frames_checked"] = len(bilder)
+
+            H, W = bilder[0].shape[:2]
+            grau = [cv2.cvtColor(b, cv2.COLOR_BGR2GRAY) for b in bilder]
+            # Der Median über alle Bilder ist die ruhende Szene: Was sich
+            # bewegt, ist in der Mehrzahl der Bilder nicht an dieser Stelle.
+            ruhe = np.median(np.stack(grau), axis=0).astype(np.uint8)
+
+            kern = np.ones((3, 3), np.uint8)
+            funde: List[Tuple] = []
+            unruhig = 0
+            for i, (g, bgr) in enumerate(zip(grau, bilder)):
+                diff = cv2.GaussianBlur(cv2.absdiff(g, ruhe), (5, 5), 0)
+                _, maske = cv2.threshold(diff, self.schwelle, 255, cv2.THRESH_BINARY)
+                maske = cv2.morphologyEx(maske, cv2.MORPH_OPEN, kern, iterations=1)
+                unruhe = float(maske.mean()) / 255.0
+                if unruhe > self.max_unruhe:
+                    unruhig += 1
+                    continue
+                maske = cv2.dilate(maske, np.ones((7, 7), np.uint8), iterations=2)
+                konturen, _ = cv2.findContours(
+                    maske, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                for k in konturen:
+                    x, y, w, h = cv2.boundingRect(k)
+                    flaeche = w * h
+                    if cv2.contourArea(k) / max(1, flaeche) < self.min_fuellung:
+                        continue                  # zerfranst: Zweige, Gras
+                    if not (self.min_flaeche <= flaeche <= self.max_flaeche):
+                        continue
+                    if h > self.max_hoehe:            # zu hoch: Mensch
+                        continue
+                    if (y + h) < H * self.min_bodenanteil:   # zu weit oben
+                        continue
+                    seitenverhaeltnis = w / max(1, h)
+                    if not (0.4 <= seitenverhaeltnis <= 4.0):
+                        continue
+                    # Deckungsgrad: Wie viel des Rahmens ist wirklich bewegt?
+                    anteil = float(maske[y:y + h, x:x + w].mean()) / 255.0
+                    if anteil < 0.25:
+                        continue
+                    funde.append((i, x, y, w, h, flaeche, anteil))
+
+            if unruhig:
+                ergebnis["unruhige_bilder"] = unruhig
+            if unruhig > len(bilder) * 0.6:
+                # Fast durchgehend unruhig: keine verlässliche Aussage.
+                ergebnis["error"] = (f"Bild zu unruhig ({unruhig} von "
+                                     f"{len(bilder)}) – Regen, Schnee oder "
+                                     f"Lichtwechsel")
+                return ergebnis
+            if not funde:
+                return ergebnis
+
+            # Nur was in mehreren Bildern an ähnlicher Stelle auftaucht, ist
+            # ein Tier; einzelne Ausschläge sind Regen, Schatten oder Rauschen.
+            gruppen: List[List[Tuple]] = []
+            for f in sorted(funde, key=lambda t: t[0]):
+                _, x, y, w, h, _, _ = f
+                mx, my = x + w / 2, y + h / 2
+                passend = None
+                for g in gruppen:
+                    # Gegen jedes Mitglied prüfen: Bei schneller Bewegung
+                    # reißt die Kette sonst und ein Tier zählt doppelt.
+                    for _, gx, gy, gw, gh, _, _ in g:
+                        if (abs(mx - (gx + gw / 2)) < 260
+                                and abs(my - (gy + gh / 2)) < 190):
+                            passend = g
+                            break
+                    if passend is not None:
+                        break
+                if passend is None:
+                    gruppen.append([f])
+                else:
+                    passend.append(f)
+
+            def _am_stueck(g) -> int:
+                """
+                Längste Folge aufeinanderfolgender Bilder, in denen die
+                Gruppe vorkommt (ein ausgelassenes Bild ist erlaubt).
+
+                Ein Tier ist durchgehend zu sehen. Regen und Rauschen
+                erzeugen Flecken, die zufällig mehrfach in dieselbe Gegend
+                fallen, aber nicht in einer Folge.
+                """
+                nummern = sorted({e[0] for e in g})
+                lang = beste_lang = 1
+                for a, b in zip(nummern, nummern[1:]):
+                    if b - a <= 2:
+                        lang += 1
+                        beste_lang = max(beste_lang, lang)
+                    else:
+                        lang = 1
+                return beste_lang
+
+            def _strecke(g) -> float:
+                """Luftlinie zwischen der ersten und der letzten Position."""
+                nach_zeit = sorted(g, key=lambda t: t[0])
+                _, x1, y1, w1, h1, _, _ = nach_zeit[0]
+                _, x2, y2, w2, h2, _, _ = nach_zeit[-1]
+                return float(np.hypot((x2 + w2 / 2) - (x1 + w1 / 2),
+                                      (y2 + h2 / 2) - (y1 + h1 / 2)))
+
+            echte = [g for g in gruppen
+                     if len({e[0] for e in g}) >= self.min_frames
+                     and _am_stueck(g) >= self.min_frames
+                     and _strecke(g) >= self.min_strecke]
+            if not echte:
+                return ergebnis
+
+            ergebnis["cats"] = len(echte)
+            ergebnis["frames_with_cats"] = len({e[0] for g in echte for e in g})
+            # Als Maß dient, wie klar und wie oft die Bewegung war.
+            beste = max(echte, key=lambda g: len(g))
+            sicht = min(1.0, len({e[0] for e in beste}) / max(3, len(bilder) * 0.25))
+            ergebnis["confidence"] = round(0.3 + 0.6 * sicht, 3)
+            ergebnis["stellen"] = [
+                {"bild": e[0], "x": e[1], "y": e[2], "b": e[3], "h": e[4]}
+                for g in echte for e in (max(g, key=lambda t: t[5]),)
+            ]
+
+            if save_crops_to is not None:
+                _, x, y, w, h, _, _ = max(beste, key=lambda t: t[5])
+                nr = max(beste, key=lambda t: t[5])[0]
+                rand = 25
+                aus = bilder[nr][max(0, y - rand):min(H, y + h + rand),
+                                 max(0, x - rand):min(W, x + w + rand)]
+                if aus.size:
+                    try:
+                        save_crops_to.mkdir(parents=True, exist_ok=True)
+                        cv2.imwrite(str(save_crops_to / f"{crop_prefix}.jpg"), aus,
+                                    [cv2.IMWRITE_JPEG_QUALITY, 92])
+                    except Exception as exc:
+                        log.debug("Ausschnitt nicht gespeichert: %s", exc)
+
+        except Exception as exc:
+            log.warning("Bewegungsanalyse fehlgeschlagen: %s", exc)
+            ergebnis["error"] = str(exc)
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        return ergebnis

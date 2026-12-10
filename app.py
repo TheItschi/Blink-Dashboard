@@ -111,6 +111,18 @@ CAT_FRAMES         = int(os.environ.get("CAT_FRAMES", "5"))
 # "3x2" untersucht sechs überlappende Felder zusätzlich zum ganzen Bild,
 # "aus" nur das ganze Bild (schneller, erkennt aber nur große Tiere).
 CAT_TILES          = os.environ.get("CAT_TILES", "3x2")
+# Verfahren: "bewegung" wertet aus, was sich im Clip bewegt – das einzige,
+# das bei dieser Kameraperspektive und nachts im Infrarotbild verlässlich
+# arbeitet. "modell" nutzt die Objekterkennung (erkennt kleine Tiere aus
+# dieser Höhe kaum), "beides" meldet, wenn eines von beiden anschlägt.
+CAT_METHOD         = os.environ.get("CAT_METHOD", "bewegung").lower()
+# Grenzwerte der Bewegungsauswertung, je nach Kamerahöhe anzupassen
+MOT_MIN_FLAECHE    = int(os.environ.get("MOT_MIN_FLAECHE", "500"))
+MOT_MAX_FLAECHE    = int(os.environ.get("MOT_MAX_FLAECHE", "20000"))
+MOT_MAX_HOEHE      = int(os.environ.get("MOT_MAX_HOEHE", "170"))
+MOT_MIN_STRECKE    = int(os.environ.get("MOT_MIN_STRECKE", "45"))
+MOT_SCHWELLE       = int(os.environ.get("MOT_SCHWELLE", "25"))
+MOT_MIN_BODEN      = float(os.environ.get("MOT_MIN_BODEN", "0.30"))
 CAT_SAVE_CROPS     = os.environ.get("CAT_SAVE_CROPS", "1").strip() not in ("0", "false", "no")
 CAT_CAMERAS        = [c.strip() for c in os.environ.get("CAT_CAMERAS", "").split(",") if c.strip()]
 # Takt der Analyse-Schleife; bewusst getrennt vom Video-Poll, damit dessen
@@ -132,32 +144,62 @@ MODELS_DIR = DATA_DIR / "models"
 CROPS_DIR  = DATA_DIR / "cat_crops"
 
 _cat_detector = None
+_cat_motion   = None
 _cat_store    = None
 _cat_notifier = None
-_cat_lock     = asyncio.Lock()   # Inferenz serialisieren (CPU-gebunden)
+_cat_lock     = asyncio.Lock()   # Auswertung serialisieren (CPU-gebunden)
 
 
 def _init_cat_detection() -> None:
     """Richtet Erkennung, Ergebnisspeicher und Domoticz-Meldung ein."""
-    global _cat_detector, _cat_store, _cat_notifier
+    global _cat_detector, _cat_motion, _cat_store, _cat_notifier
     if not CAT_DETECTION:
         log.info("Katzenerkennung ist abgeschaltet (CAT_DETECTION=0).")
         return
     try:
-        from catdetect import CatDetector, DetectionStore, DomoticzNotifier
+        from catdetect import (CatDetector, DetectionStore, DomoticzNotifier,
+                               MotionDetector)
         _cat_detector = CatDetector(MODELS_DIR, confidence=CAT_CONFIDENCE)
+        _cat_motion   = MotionDetector(
+            min_flaeche=MOT_MIN_FLAECHE, max_flaeche=MOT_MAX_FLAECHE,
+            max_hoehe=MOT_MAX_HOEHE, min_bodenanteil=MOT_MIN_BODEN,
+            min_strecke=MOT_MIN_STRECKE, schwelle=MOT_SCHWELLE,
+        )
         _cat_store    = DetectionStore(DATA_DIR / "cat_detections.json")
         _cat_notifier = DomoticzNotifier(
             DOMOTICZ_URL, DOMOTICZ_CAT_IDX, DOMOTICZ_TEXT_IDX,
             DOMOTICZ_USER, DOMOTICZ_PASSWORD,
         )
-        if _cat_notifier.enabled:
-            log.info("Katzenerkennung aktiv, meldet an Domoticz (%s).", DOMOTICZ_URL)
-        else:
-            log.info("Katzenerkennung aktiv, ohne Domoticz-Meldung.")
+        log.info("Katzenerkennung aktiv, Verfahren '%s'%s.", CAT_METHOD,
+                 f", meldet an Domoticz ({DOMOTICZ_URL})"
+                 if _cat_notifier.enabled else ", ohne Domoticz-Meldung")
     except Exception as exc:
         log.error("Katzenerkennung konnte nicht eingerichtet werden: %s", exc)
         _cat_detector = None
+
+
+def _clip_untersuchen(data: bytes, crops_dir, prefix: str) -> Dict:
+    """
+    Untersucht einen Clip nach dem eingestellten Verfahren.
+
+    Die Bewegungsauswertung ist der Normalfall: Die Objekterkennung findet
+    eine Katze aus dieser Kamerahöhe nicht – an acht echten Aufnahmen
+    gemessen blieb sie unter 0,2, nachts bei null.
+    """
+    if CAT_METHOD in ("bewegung", "motion") and _cat_motion is not None:
+        return _cat_motion.analyze_video(data, save_crops_to=crops_dir,
+                                         crop_prefix=prefix)
+    if CAT_METHOD in ("beides", "both") and _cat_motion is not None:
+        r = _cat_motion.analyze_video(data, save_crops_to=crops_dir,
+                                      crop_prefix=prefix)
+        if r.get("cats"):
+            return r
+        zweit = _cat_detector.analyze_video(
+            data, CAT_FRAMES, crops_dir, prefix, CAT_TILES)
+        zweit["verfahren"] = "modell (Bewegung fand nichts)"
+        return zweit
+    return _cat_detector.analyze_video(data, CAT_FRAMES, crops_dir,
+                                       prefix, CAT_TILES)
 
 # ──────────────────────────────────────────────
 #  FastAPI-App
@@ -625,11 +667,9 @@ async def analyze_new_clips(max_clips: int = None) -> int:
             # auslagern, damit der Webserver antwortfähig bleibt.
             async with _cat_lock:
                 result = await asyncio.to_thread(
-                    _cat_detector.analyze_video,
-                    data, CAT_FRAMES,
+                    _clip_untersuchen, data,
                     CROPS_DIR if CAT_SAVE_CROPS else None,
                     f"{camera.replace(' ', '_')}_{clip_id}",
-                    CAT_TILES,
                 )
 
             result["camera"] = camera
@@ -1462,6 +1502,12 @@ async def api_cats_test(clip_id: Optional[int] = None, nr: int = 1,
     if not data:
         raise HTTPException(status_code=502, detail="Clip konnte nicht geladen werden")
 
+    # Bewegungsauswertung – das eingestellte Hauptverfahren
+    bewegung = {}
+    if _cat_motion is not None:
+        async with _cat_lock:
+            bewegung = await asyncio.to_thread(_cat_motion.analyze_video, data)
+
     original = _cat_detector.confidence
     versuche = {}
     try:
@@ -1514,11 +1560,13 @@ async def api_cats_test(clip_id: Optional[int] = None, nr: int = 1,
         "kamera": v.get("device_name"),
         "zeit": v.get("_ts_display"),
         "groesse_kb": round(len(data) / 1024),
+        "verfahren": CAT_METHOD,
+        "bewegung": bewegung,
         "je_schwellwert": versuche,
         "gegenprobe_bei_0.20": gegenprobe,
-        "hinweis": "bilder_geprueft = 0 bedeutet, dass der Clip nicht dekodiert "
-                   "werden konnte. Findet die Gegenprobe ebenfalls nichts, ist "
-                   "das Tier vermutlich zu klein oder zu undeutlich im Bild.",
+        "hinweis": "'bewegung' ist das Hauptverfahren; die Schwellwerte "
+                   "darunter betreffen nur die Objekterkennung, die aus dieser "
+                   "Kamerahöhe kaum eine Katze findet.",
     })
 
 
@@ -1589,6 +1637,13 @@ async def api_cats_frames(clip_id: Optional[int] = None, nr: int = 1,
             cap = cv2.VideoCapture(tmp)
             total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             step = max(1, total // (frames + 1)) if total > 0 else 8
+            # Bewegungsfunde vorab bestimmen, um sie einzeichnen zu können
+            bewegt = {}
+            if _cat_motion is not None:
+                mr = _cat_motion.analyze_video(data)
+                for st in mr.get("stellen", []):
+                    bewegt.setdefault(st["bild"], []).append(st)
+
             kacheln, i, n = [], 0, 0
             while n < frames:
                 ok, fr = cap.read()
@@ -1614,6 +1669,12 @@ async def api_cats_frames(clip_id: Optional[int] = None, nr: int = 1,
                                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, farbe, 2)
                     # Bildnummer und Helligkeit einblenden: zeigt dunkle
                     # oder leere Bilder auf den ersten Blick.
+                    for st in bewegt.get(i, []):
+                        cv2.rectangle(fr, (st["x"], st["y"]),
+                                      (st["x"] + st["b"], st["y"] + st["h"]),
+                                      (255, 0, 255), 3)
+                        cv2.putText(fr, "BEWEGUNG", (st["x"], max(18, st["y"] - 8)),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 255), 2)
                     hell = int(fr.mean())
                     cv2.putText(fr, f"#{i}  Helligkeit {hell}", (10, fr.shape[0] - 12),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)

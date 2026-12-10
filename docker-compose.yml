@@ -19,6 +19,16 @@ services:
       # Nur diese Kameras auswerten (leer = alle), kommagetrennt:
       # - CAT_CAMERAS=Terrasse von links,Terrasse von rechts
       # Erkennungsschwelle 0..1 – niedriger = empfindlicher, mehr Fehlalarme
+      # Verfahren: bewegung (Normalfall) | modell | beides
+      - CAT_METHOD=bewegung
+      # Grenzwerte der Bewegungsauswertung, je nach Kamerahöhe anzupassen:
+      # MOT_MAX_HOEHE trennt Katze von Mensch, MOT_MIN_STRECKE hält
+      # wehendes Gras heraus, MOT_MIN_BODEN blendet den oberen Bildteil aus.
+      - MOT_MIN_FLAECHE=500
+      - MOT_MAX_FLAECHE=20000
+      - MOT_MAX_HOEHE=170
+      - MOT_MIN_STRECKE=45
+      - MOT_MIN_BODEN=0.30
       - CAT_CONFIDENCE=0.35
       # Ausschnitte erkannter Katzen sichern (Trainingsmaterial für später)
       - CAT_SAVE_CROPS=1
