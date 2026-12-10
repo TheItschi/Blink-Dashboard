@@ -75,7 +75,7 @@ class Trainingsdaten:
 
     # ---- Kandidaten aufnehmen -------------------------------------------
     def aufnehmen(self, bild, kamera: str, clip_id, rahmen: Tuple[int, int, int, int],
-                  nacht: bool = False) -> Optional[str]:
+                  nacht: bool = False, folge: Optional[List] = None) -> Optional[str]:
         """
         Legt ein Vollbild mit vorgeschlagenem Rahmen ab. Gibt die Kennung
         zurück, oder None, wenn schon genug Ähnliches vorliegt.
@@ -94,6 +94,12 @@ class Trainingsdaten:
         pfad = self.bilder_dir / f"{kennung}.jpg"
         try:
             cv2.imwrite(str(pfad), bild, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            # Zwei Nachbarbilder dazu: Ein laufendes Tier ist auf einem
+            # Einzelbild verwischt, erst die Folge zeigt, was es ist. Sie
+            # dienen nur der Beurteilung, nicht dem Training selbst.
+            for nr, f in enumerate(folge or []):
+                cv2.imwrite(str(self.bilder_dir / f"{kennung}_f{nr}.jpg"), f,
+                            [cv2.IMWRITE_JPEG_QUALITY, 85])
         except Exception as exc:
             log.warning("Trainingsbild nicht gespeichert: %s", exc)
             return None
@@ -105,6 +111,7 @@ class Trainingsdaten:
             "clip_id": str(clip_id),
             "vorschlag": [int(x), int(y), int(w), int(h)],
             "nacht": bool(nacht),
+            "folge": len(folge or []),
             "klasse": None,          # endgültige Beschriftung
             "auto": None,            # Vorschlag des Vision-Modells
             "auto_sicher": False,    # hat es sich festgelegt?
@@ -155,6 +162,22 @@ class Trainingsdaten:
 
     def eintrag(self, kennung: str) -> Optional[Dict]:
         return self._daten.get(kennung)
+
+    def folge_laden(self, kennung: str) -> List:
+        """Die gespeicherten Nachbarbilder eines Kandidaten."""
+        try:
+            import cv2
+        except ImportError:
+            return []
+        e = self._daten.get(kennung) or {}
+        bilder = []
+        for nr in range(int(e.get("folge", 0))):
+            p = self.bilder_dir / f"{kennung}_f{nr}.jpg"
+            if p.exists():
+                b = cv2.imread(str(p))
+                if b is not None:
+                    bilder.append(b)
+        return bilder
 
     def beschriften(self, kennung: str, klasse: Optional[int],
                     rahmen: Optional[List[int]] = None) -> bool:
@@ -373,9 +396,15 @@ class Vorbeschrifter:
     """
 
     FRAGE = (
-        "Das Bild zeigt einen Ausschnitt aus einer Terrassen-Überwachungskamera, "
-        "aufgenommen aus etwa vier Metern Höhe mit Weitwinkel. Der markierte "
-        "Bereich ist vergrößert.\n\n"
+        "Oben siehst du denselben Bildausschnitt zu drei aufeinanderfolgenden "
+        "Zeitpunkten, stark vergrößert; unten die ganze Szene mit rot "
+        "markierter Stelle. Aufgenommen aus etwa vier Metern Höhe mit "
+        "Weitwinkel.\n\n"
+        "Die Kamera belichtet lang, deshalb ist ein laufendes Tier verwischt. "
+        "Achte auf Körperform, Schwanz und Gangart über die drei Zeitpunkte "
+        "hinweg, nicht auf scharfe Einzelheiten. Es handelt sich um eine "
+        "Hausterrasse – ein verwischtes längliches Tier mit langem Schwanz "
+        "ist dort weit eher eine Katze als ein Wildtier.\n\n"
         "Welche dieser Möglichkeiten trifft zu?\n"
         "  weiss  – eine überwiegend weiße Katze, meist mit dunklen Abzeichen "
         "am Kopf und einem dunklen Fleck auf dem Rücken\n"
@@ -393,17 +422,30 @@ class Vorbeschrifter:
 
     NAME_ZU_NUMMER = {"weiss": 0, "grau": 1, "mensch": 2, "nichts": -1}
 
-    def __init__(self, adresse: str, modell: str, zeitlimit: int = 120):
+    def __init__(self, adresse: str, modell: str, zeitlimit: int = 120,
+                 kachel: int = 384):
         self.adresse = adresse.rstrip("/")
         self.modell = modell
         self.zeitlimit = zeitlimit
+        # Kantenlänge je Zeitpunkt. Jeder Bildpunkt kostet beim Modell
+        # Rechenzeit und Speicher, deshalb so klein wie vertretbar.
+        self.kachel = kachel
 
-    def _bild_aufbereiten(self, bild, rahmen: Tuple[int, int, int, int]):
+    def _bild_aufbereiten(self, bild, rahmen: Tuple[int, int, int, int],
+                          folge: Optional[List] = None):
         """
-        Macht aus Vollbild und Rahmen eine Vorlage für das Modell:
-        links der vergrößerte Ausschnitt, rechts das Gesamtbild mit
-        Markierung. Beides zusammen, weil der Ausschnitt allein oft
-        mehrdeutig ist und das Gesamtbild allein zu klein.
+        Macht die Vorlage für das Modell.
+
+        Mit `folge` – mehreren Bildern desselben Fundes – werden drei
+        Zeitpunkte nebeneinander gezeigt, darunter das Gesamtbild mit
+        Markierung. Grund: Die Kamera belichtet lang, ein laufendes Tier
+        ist auf jedem Einzelbild verwischt, und ein verschmierter dunkler
+        Körper sieht aus wie ein Marder. Erst Gangart und Körperform über
+        die Zeit machen daraus erkennbar eine Katze.
+
+        Ohne `folge` bleibt es beim vergrößerten Ausschnitt neben dem
+        Gesamtbild: Der Ausschnitt allein ist oft mehrdeutig, das
+        Gesamtbild allein zu klein.
         """
         import cv2
         import numpy as np
@@ -417,10 +459,30 @@ class Vorbeschrifter:
         if teil.size == 0:
             teil = bild.copy()
 
-        seite = 448
-        hoch = cv2.resize(teil, (seite, seite), interpolation=cv2.INTER_CUBIC)
+        seite = self.kachel
         gesamt = bild.copy()
         cv2.rectangle(gesamt, (x, y), (x + w, y + h), (0, 0, 255), 4)
+
+        if folge:
+            # Drei Zeitpunkte nebeneinander, darunter die Gesamtansicht
+            auswahl = [folge[0],
+                       folge[len(folge) // 2],
+                       folge[-1]] if len(folge) >= 3 else list(folge)
+            kacheln = []
+            for f in auswahl:
+                t = f[y1:y2, x1:x2]
+                if t.size == 0:
+                    t = f
+                kacheln.append(cv2.resize(t, (seite, seite),
+                                          interpolation=cv2.INTER_CUBIC))
+            oben = np.hstack(kacheln)
+            breite = oben.shape[1]
+            # Die Gesamtansicht dient nur der Einordnung, wo auf der
+            # Terrasse das ist – sie darf flacher sein als maßstäblich.
+            unten = cv2.resize(gesamt, (breite, int(breite * H / W * 0.62)))
+            return np.vstack([oben, unten])
+
+        hoch = cv2.resize(teil, (seite, seite), interpolation=cv2.INTER_CUBIC)
         gesamt = cv2.resize(gesamt, (seite, int(seite * H / W)))
         unterschied = seite - gesamt.shape[0]
         if unterschied > 0:
@@ -431,7 +493,8 @@ class Vorbeschrifter:
             gesamt = gesamt[:seite]
         return np.hstack([hoch, gesamt])
 
-    def fragen(self, bild, rahmen: Tuple[int, int, int, int]) -> Dict:
+    def fragen(self, bild, rahmen: Tuple[int, int, int, int],
+               folge: Optional[List] = None) -> Dict:
         """Gibt {'klasse': int|None, 'sicher': bool, 'roh': str} zurück."""
         try:
             import base64
@@ -441,7 +504,7 @@ class Vorbeschrifter:
             return {"klasse": None, "sicher": False, "fehler": str(exc)}
 
         try:
-            vorlage = self._bild_aufbereiten(bild, rahmen)
+            vorlage = self._bild_aufbereiten(bild, rahmen, folge)
             ok, puffer = cv2.imencode(".jpg", vorlage,
                                       [cv2.IMWRITE_JPEG_QUALITY, 90])
             if not ok:

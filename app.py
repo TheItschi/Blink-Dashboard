@@ -1906,10 +1906,17 @@ async def _kandidaten_sammeln(max_clips: int, je_clip: int) -> None:
                             nr = min(st["bild"], len(bilder) - 1)
                             if nr < 0:
                                 continue
+                            # Zwei Nachbarbilder mitnehmen: Bei langer
+                            # Belichtung ist ein laufendes Tier auf einem
+                            # Einzelbild verwischt.
+                            nachbarn = [bilder[k] for k in
+                                        (max(0, nr - 4), min(len(bilder) - 1, nr + 4))
+                                        if 0 <= k < len(bilder)]
                             if _training.aufnehmen(
                                     bilder[nr], kamera, f"{clip_id}_{nr}",
                                     (st["x"], st["y"], st["b"], st["h"]),
-                                    nacht=_ist_nachtaufnahme(bilder[nr])):
+                                    nacht=_ist_nachtaufnahme(bilder[nr]),
+                                    folge=[bilder[nr]] + nachbarn):
                                 n += 1
                         return n
                     finally:
@@ -1982,7 +1989,8 @@ async def _vorbeschriften(grenze: int) -> None:
                 _vlm_job["fertig"] += 1
                 continue
             x, y, w, h = eintrag.get("rahmen") or eintrag["vorschlag"]
-            antwort = await asyncio.to_thread(v.fragen, bild, (x, y, w, h))
+            folge = await asyncio.to_thread(_training.folge_laden, kennung)
+            antwort = await asyncio.to_thread(v.fragen, bild, (x, y, w, h), folge)
             if antwort.get("fehler"):
                 _vlm_job["fehler"] += 1
                 if _vlm_job["fehler"] <= 3:
