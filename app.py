@@ -1289,6 +1289,78 @@ async def api_delete_all_videos():
     return JSONResponse({"ok": True, "started": True})
 
 
+@app.get("/api/diag")
+async def api_diag():
+    """
+    Übersicht über das, was die App tatsächlich sieht: welche Kameras im
+    System sind, wie viele Clips je Kamera und Tag im lokalen Manifest
+    stehen und wie weit die Analyse ist. Zum Abgleich mit der Blink-App.
+    """
+    if _blink is None:
+        raise HTTPException(status_code=401, detail="Nicht eingeloggt")
+
+    syncs = []
+    for sync_name, sync in _blink.sync.items():
+        manifest = sync._local_storage.get("manifest", set())
+        syncs.append({
+            "name": sync_name,
+            "local_storage": bool(sync.local_storage),
+            "manifest_id": sync._local_storage.get("last_manifest_id"),
+            "clips_im_manifest": len(manifest),
+            "kameras": [
+                {
+                    "name": n,
+                    "typ": getattr(c, "camera_type", "?"),
+                    "speichert_lokal": getattr(c, "camera_type", "") not in ("mini", "doorbell"),
+                }
+                for n, c in sync.cameras.items()
+            ],
+        })
+
+    # Clips je Kamera und Tag, dazu Analysestand
+    per_cam: Dict[str, Dict] = {}
+    heute = datetime.now(timezone.utc).astimezone(DISPLAY_TZ).strftime("%d.%m.%Y")
+    for v in _video_cache:
+        cam = v.get("device_name", "?")
+        tag = (v.get("_ts_display") or "")[:10]
+        e = per_cam.setdefault(cam, {"clips_gesamt": 0, "heute": 0,
+                                     "analysiert": 0, "mit_katze": 0, "offen": 0})
+        e["clips_gesamt"] += 1
+        if tag == heute:
+            e["heute"] += 1
+        det = _cat_store.get(v.get("_clip_id")) if _cat_store else None
+        if det is None:
+            e["offen"] += 1
+        else:
+            e["analysiert"] += 1
+            if det.get("cats", 0) > 0:
+                e["mit_katze"] += 1
+
+    # Die zehn jüngsten Clips im Klartext – direkt mit der App vergleichbar
+    neueste = [
+        {
+            "zeit": v.get("_ts_display"),
+            "kamera": v.get("device_name"),
+            "clip_id": v.get("_clip_id"),
+            "analyse": (lambda d: "offen" if d is None
+                        else (f"{d['cats']} Katze(n), {d.get('confidence', 0):.2f}"
+                              if d.get("cats", 0) else "keine Katze"))(
+                _cat_store.get(v.get("_clip_id")) if _cat_store else None),
+        }
+        for v in _video_cache[:10]
+    ]
+
+    return JSONResponse({
+        "zeitzone": str(DISPLAY_TZ) if DISPLAY_TZ else "Systemzeit",
+        "clips_im_cache": len(_video_cache),
+        "sync_module": syncs,
+        "je_kamera": per_cam,
+        "neueste_clips": neueste,
+        "hinweis": "Minis und Doorbells speichern nicht im Sync Module; "
+                   "ihre Clips liegen in der Blink-Cloud und erscheinen hier nicht.",
+    })
+
+
 @app.get("/api/cats")
 async def api_cats(limit: int = 20):
     """
