@@ -115,6 +115,9 @@ Gesteuert über Umgebungsvariablen in `docker-compose.yml`:
 | `CAT_CONFIDENCE` | `0.35` | Schwelle 0–1; niedriger = empfindlicher |
 | `CAT_FRAMES` | `5` | Geprüfte Bilder je Clip |
 | `CAT_SAVE_CROPS` | `1` | Ausschnitte erkannter Tiere sichern |
+| `CAT_INTERVAL_SECONDS` | `30` | Takt der Analyse |
+| `CAT_BATCH_SIZE` | `10` | Clips je Durchlauf |
+| `CAT_NOTIFY_MAX_AGE_MIN` | `15` | Nur so frische Sichtungen melden |
 | `DOMOTICZ_URL` | *(leer)* | z. B. `http://192.168.1.100:8080` |
 | `DOMOTICZ_CAT_IDX` | *(leer)* | IDX eines virtuellen Schalters |
 | `DOMOTICZ_TEXT_IDX` | *(leer)* | Optional: Text-Gerät für Details |
@@ -126,6 +129,16 @@ Text-Gerät erhält Details der Form `2 Katzen · Terrasse von links · 14:32`.
 
 **Warum mehrere Bilder je Clip:** Die Aufnahme startet mit der Bewegung — im
 ersten Bild ist das Tier oft noch am Rand oder gar nicht zu sehen.
+
+**Erster Start:** Vorhandene Clips werden nachgeholt, je Durchlauf
+`CAT_BATCH_SIZE` Stück. Bei 100 Clips dauert das einige Minuten; das Log zeigt
+den Fortschritt. Gemeldet werden dabei nur Sichtungen aus den letzten
+`CAT_NOTIFY_MAX_AGE_MIN` Minuten, sonst käme für jeden alten Clip eine
+Domoticz-Meldung.
+
+**Eigener Takt:** Die Analyse läuft in einer eigenen Schleife, getrennt vom
+Video-Poll. Sonst würde ihre Dauer den 60-Sekunden-Rhythmus verschieben, den
+das Dashboard herunterzählt.
 
 **Schnittstellen:**
 

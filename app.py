@@ -109,6 +109,14 @@ CAT_CONFIDENCE     = float(os.environ.get("CAT_CONFIDENCE", "0.35"))
 CAT_FRAMES         = int(os.environ.get("CAT_FRAMES", "5"))
 CAT_SAVE_CROPS     = os.environ.get("CAT_SAVE_CROPS", "1").strip() not in ("0", "false", "no")
 CAT_CAMERAS        = [c.strip() for c in os.environ.get("CAT_CAMERAS", "").split(",") if c.strip()]
+# Takt der Analyse-Schleife; bewusst getrennt vom Video-Poll, damit dessen
+# 60-Sekunden-Rhythmus (den das Frontend herunterzählt) stabil bleibt.
+CAT_INTERVAL_SECONDS = int(os.environ.get("CAT_INTERVAL_SECONDS", "30"))
+# Clips je Durchlauf – begrenzt die Last auf dem Sync Module
+CAT_BATCH_SIZE       = int(os.environ.get("CAT_BATCH_SIZE", "10"))
+# Nur Sichtungen aus diesem Zeitfenster an Domoticz melden. Verhindert eine
+# Meldungsflut, wenn beim ersten Start der Altbestand nachgeholt wird.
+CAT_NOTIFY_MAX_AGE_MIN = int(os.environ.get("CAT_NOTIFY_MAX_AGE_MIN", "15"))
 
 DOMOTICZ_URL       = os.environ.get("DOMOTICZ_URL", "").strip()
 DOMOTICZ_CAT_IDX   = os.environ.get("DOMOTICZ_CAT_IDX", "").strip()
@@ -538,6 +546,20 @@ def thumb_proxy_url(thumb_path: str) -> str:
 #  Startup: Session wiederherstellen
 # ──────────────────────────────────────────────
 _poll_task: Optional[asyncio.Task] = None
+_cat_task: Optional[asyncio.Task] = None
+
+
+def _is_recent(video: Dict, max_age_minutes: int) -> bool:
+    """Prüft, ob ein Clip jünger als die angegebene Zeitspanne ist."""
+    try:
+        created = video.get("_ts_sort") or video.get("created_at", "")
+        dt = datetime.fromisoformat(created)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - dt).total_seconds() / 60
+        return age <= max_age_minutes
+    except Exception:
+        return False   # im Zweifel nicht melden
 
 
 async def _fetch_clip_bytes(sync_module, item) -> Optional[bytes]:
@@ -555,27 +577,35 @@ async def _fetch_clip_bytes(sync_module, item) -> Optional[bytes]:
     return await response.read()
 
 
-async def analyze_new_clips(max_clips: int = 10) -> int:
+async def analyze_new_clips(max_clips: int = None) -> int:
     """
     Untersucht noch nicht analysierte Clips auf Katzen und meldet Funde
     an Domoticz. Gibt die Zahl der neu analysierten Clips zurück.
 
-    Läuft im Hintergrund-Poll, nicht beim Seitenaufruf: Der Clip muss
-    heruntergeladen werden, das soll keine Anfrage blockieren.
+    Läuft in einer eigenen Schleife, nicht beim Seitenaufruf: Jeder Clip
+    muss dafür heruntergeladen werden.
     """
     if _cat_detector is None or _blink is None:
         return 0
+    if max_clips is None:
+        max_clips = CAT_BATCH_SIZE
+
+    # Was steht überhaupt an?
+    pending = [
+        v for v in _video_cache
+        if v.get("_clip_id") is not None
+        and not _cat_store.has(v["_clip_id"])
+        and (not CAT_CAMERAS or v.get("device_name") in CAT_CAMERAS)
+    ]
+    if not pending:
+        return 0
 
     analyzed = 0
-    for v in _video_cache:
+    for v in pending:
         if analyzed >= max_clips:
             break
-        clip_id = v.get("_clip_id")
-        if clip_id is None or _cat_store.has(clip_id):
-            continue
+        clip_id = v["_clip_id"]
         camera = v.get("device_name", "?")
-        if CAT_CAMERAS and camera not in CAT_CAMERAS:
-            continue   # nur ausgewählte Kameras auswerten
 
         sync_module = _blink.sync.get(v.get("_sync_name", ""))
         item = v.get("_item")
@@ -605,7 +635,10 @@ async def analyze_new_clips(max_clips: int = 10) -> int:
             if result.get("cats", 0) > 0:
                 log.info("Clip %s (%s): %d Katze(n), Konfidenz %.2f",
                          clip_id, camera, result["cats"], result.get("confidence", 0))
-                if _cat_notifier is not None:
+                # Nur frische Sichtungen melden. Beim ersten Lauf wird der
+                # gesamte Bestand nachgeholt – ohne diese Grenze käme für
+                # jeden alten Clip eine Domoticz-Meldung.
+                if _cat_notifier is not None and _is_recent(v, CAT_NOTIFY_MAX_AGE_MIN):
                     await _cat_notifier.notify(
                         result["cats"], camera, result.get("created_at", "")
                     )
@@ -613,8 +646,30 @@ async def analyze_new_clips(max_clips: int = 10) -> int:
             log.warning("Analyse von Clip %s fehlgeschlagen: %s", clip_id, exc)
 
     if analyzed:
-        log.info("Katzenerkennung: %d neue Clips untersucht.", analyzed)
+        remaining = len(pending) - analyzed
+        if remaining > 0:
+            log.info("Katzenerkennung: %d Clips untersucht, %d noch offen.",
+                     analyzed, remaining)
+        else:
+            log.info("Katzenerkennung: %d Clips untersucht, Bestand vollständig.",
+                     analyzed)
     return analyzed
+
+
+async def _cat_analysis_loop():
+    """
+    Untersucht neue Clips auf Katzen – in einer eigenen Schleife, damit die
+    Dauer der Analyse den 60-Sekunden-Takt des Video-Polls nicht verschiebt
+    (das Frontend zählt diesen Takt herunter).
+    """
+    await asyncio.sleep(15)   # ersten Video-Poll abwarten
+    while True:
+        try:
+            if _cat_detector is not None and is_logged_in():
+                await analyze_new_clips()
+        except Exception as exc:
+            log.warning("Katzenerkennung fehlgeschlagen: %s", exc)
+        await asyncio.sleep(CAT_INTERVAL_SECONDS)
 
 
 async def _background_poll_loop():
@@ -637,10 +692,6 @@ async def _background_poll_loop():
                 _last_refresh = None  # Cache invalidieren, erzwingt echten Refresh
                 count = len(await fetch_videos())
                 log.info("Hintergrund-Refresh: %d Videos.", count)
-
-                # Neue Clips auf Katzen untersuchen
-                if _cat_detector is not None:
-                    await analyze_new_clips()
         except Exception as exc:
             log.warning("Hintergrund-Refresh fehlgeschlagen: %s", exc)
             await handle_possible_auth_error(exc)
@@ -648,16 +699,20 @@ async def _background_poll_loop():
 
 @app.on_event("startup")
 async def on_startup():
-    global _poll_task
+    global _poll_task, _cat_task
     _init_cat_detection()
     await try_restore_session()
     _poll_task = asyncio.create_task(_background_poll_loop())
+    if _cat_detector is not None:
+        _cat_task = asyncio.create_task(_cat_analysis_loop())
 
 
 @app.on_event("shutdown")
 async def on_shutdown():
     if _poll_task:
         _poll_task.cancel()
+    if _cat_task:
+        _cat_task.cancel()
     if _session and not _session.closed:
         await _session.close()
 
