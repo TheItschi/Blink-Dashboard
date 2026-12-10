@@ -1350,14 +1350,56 @@ async def api_diag():
         for v in _video_cache[:10]
     ]
 
+    # Rohes Manifest vom Sync Module holen und gegen die Namenstabelle halten.
+    # blinkpy übernimmt nur Clips, deren Kameraname dort steht – alle anderen
+    # verwirft es stillschweigend. Nach einer Umbenennung tragen ältere Clips
+    # noch den alten Namen und verschwinden damit unbemerkt.
+    roh = {}
+    try:
+        from blinkpy import api as blink_api
+        for sync_name, sync in _blink.sync.items():
+            if not sync.local_storage:
+                continue
+            r1 = await blink_api.request_local_storage_manifest(
+                _blink, sync.network_id, sync.sync_id)
+            await blink_api.wait_for_command(_blink, r1)
+            r2 = await blink_api.get_local_storage_manifest(
+                _blink, sync.network_id, sync.sync_id, r1.get("id"))
+            clips = (r2 or {}).get("clips", [])
+
+            bekannt = dict(sync._names_table)
+            zaehler: Dict[str, Dict] = {}
+            for c in clips:
+                n = c.get("camera_name", "?")
+                e = zaehler.setdefault(n, {"anzahl": 0, "uebernommen": n in bekannt,
+                                           "juengster": "", "aeltester": ""})
+                e["anzahl"] += 1
+                ts = c.get("created_at", "")
+                if not e["juengster"] or ts > e["juengster"]:
+                    e["juengster"] = ts
+                if not e["aeltester"] or ts < e["aeltester"]:
+                    e["aeltester"] = ts
+
+            roh[sync_name] = {
+                "clips_laut_sync_module": len(clips),
+                "namenstabelle": bekannt,
+                "je_name_im_manifest": zaehler,
+                "verworfen": sum(v["anzahl"] for v in zaehler.values()
+                                 if not v["uebernommen"]),
+            }
+    except Exception as exc:
+        roh = {"fehler": str(exc)}
+
     return JSONResponse({
         "zeitzone": str(DISPLAY_TZ) if DISPLAY_TZ else "Systemzeit",
         "clips_im_cache": len(_video_cache),
         "sync_module": syncs,
         "je_kamera": per_cam,
         "neueste_clips": neueste,
-        "hinweis": "Minis und Doorbells speichern nicht im Sync Module; "
-                   "ihre Clips liegen in der Blink-Cloud und erscheinen hier nicht.",
+        "rohes_manifest": roh,
+        "hinweis": "'verworfen' > 0 bedeutet: Das Sync Module meldet Clips unter "
+                   "einem Kameranamen, den blinkpy nicht kennt (z.B. nach einer "
+                   "Umbenennung). Diese Clips erscheinen nicht im Dashboard.",
     })
 
 
@@ -1391,13 +1433,106 @@ async def api_cats(limit: int = 20):
     })
 
 
-@app.post("/api/cats/rescan")
-async def api_cats_rescan():
-    """Noch nicht untersuchte Clips sofort analysieren."""
+@app.get("/api/cats/test")
+async def api_cats_test(clip_id: int, sync: str = "", frames: int = 12):
+    """
+    Untersucht einen einzelnen Clip und zeigt, was dabei passiert –
+    inklusive mehrerer Schwellwerte. Zur Klärung, warum ein Clip mit
+    sichtbarer Katze als leer gilt.
+    """
     if _cat_detector is None:
         raise HTTPException(status_code=404, detail="Katzenerkennung ist abgeschaltet")
+    if _blink is None:
+        raise HTTPException(status_code=401)
+
+    v = next((x for x in _video_cache if x.get("_clip_id") == clip_id), None)
+    if v is None:
+        raise HTTPException(status_code=404, detail=f"Clip {clip_id} nicht im Cache")
+
+    sync_module = _blink.sync.get(sync or v.get("_sync_name", ""))
+    item = v.get("_item")
+    if sync_module is None or item is None:
+        raise HTTPException(status_code=404, detail="Clip nicht abrufbar")
+
+    data = await _fetch_clip_bytes(sync_module, item)
+    if not data:
+        raise HTTPException(status_code=502, detail="Clip konnte nicht geladen werden")
+
+    original = _cat_detector.confidence
+    versuche = {}
+    try:
+        for schwelle in (0.5, 0.35, 0.25, 0.15, 0.10):
+            _cat_detector.confidence = schwelle
+            async with _cat_lock:
+                r = await asyncio.to_thread(
+                    _cat_detector.analyze_video, data, frames, None, ""
+                )
+            versuche[f"{schwelle:.2f}"] = {
+                "katzen": r.get("cats", 0),
+                "konfidenz": r.get("confidence", 0),
+                "bilder_geprueft": r.get("frames_checked", 0),
+                "bilder_mit_katze": r.get("frames_with_cats", 0),
+                "fehler": r.get("error"),
+            }
+        # Gegenprobe: Werden überhaupt Objekte gefunden? Hunde und Menschen
+        # zeigen, ob die Erkennung grundsätzlich arbeitet.
+        gegenprobe = {}
+        import tempfile, cv2
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+            f.write(data); tmp = f.name
+        try:
+            cap = cv2.VideoCapture(tmp)
+            ok, frame = cap.read()
+            for _ in range(10):
+                cap.read()
+            ok2, frame2 = cap.read()
+            cap.release()
+            _cat_detector.confidence = 0.20
+            for name, cls in (("person", 0), ("hund", 16), ("vogel", 14), ("katze", 15)):
+                n = 0
+                for fr in (frame, frame2):
+                    if fr is not None:
+                        n = max(n, len(_cat_detector.detect_in_image(fr, want_class=cls)))
+                gegenprobe[name] = n
+            if frame is not None:
+                gegenprobe["bildgroesse"] = f"{frame.shape[1]}x{frame.shape[0]}"
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    finally:
+        _cat_detector.confidence = original
+
+    return JSONResponse({
+        "clip_id": clip_id,
+        "kamera": v.get("device_name"),
+        "zeit": v.get("_ts_display"),
+        "groesse_kb": round(len(data) / 1024),
+        "je_schwellwert": versuche,
+        "gegenprobe_bei_0.20": gegenprobe,
+        "hinweis": "bilder_geprueft = 0 bedeutet, dass der Clip nicht dekodiert "
+                   "werden konnte. Findet die Gegenprobe ebenfalls nichts, ist "
+                   "das Tier vermutlich zu klein oder zu undeutlich im Bild.",
+    })
+
+
+@app.post("/api/cats/rescan")
+async def api_cats_rescan(alle: bool = False):
+    """
+    Noch nicht untersuchte Clips sofort analysieren.
+    Mit ?alle=1 werden die bisherigen Ergebnisse verworfen und der
+    gesamte Bestand erneut untersucht – nötig nach einer Änderung an
+    der Erkennung.
+    """
+    if _cat_detector is None:
+        raise HTTPException(status_code=404, detail="Katzenerkennung ist abgeschaltet")
+    if alle and _cat_store is not None:
+        _cat_store.clear()
+        log.info("Erkennungsergebnisse verworfen, Bestand wird neu untersucht.")
     n = await analyze_new_clips(max_clips=25)
-    return JSONResponse({"ok": True, "analyzed": n})
+    return JSONResponse({"ok": True, "analysiert": n,
+                         "hinweis": "Der Rest folgt im laufenden Takt."})
 
 
 @app.get("/api/videos/delete-status")

@@ -168,37 +168,47 @@ class CatDetector:
                 tmp = f.name
 
             cap = cv2.VideoCapture(tmp)
-            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-            if total <= 0:
-                cap.release()
+            if not cap.isOpened():
+                result["error"] = "Clip nicht lesbar"
                 return result
 
-            # Frames gleichmäßig verteilen, Anfang und Ende auslassen
-            step = max(1, total // (frames + 1))
-            positions = [min(total - 1, step * (i + 1)) for i in range(frames)]
+            # Sequenziell lesen statt Einzelbilder anzuspringen: Die Bildanzahl
+            # ist bei manchen MP4s nicht abfragbar, und gezieltes Anspringen
+            # schlägt je nach Codec fehl. Beides führte vorher dazu, dass gar
+            # kein Bild geprüft wurde – das Ergebnis war stillschweigend "0".
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            step = max(1, total // (frames + 1)) if total > 0 else 8
 
             best_crop = None
-            for pos in positions:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, pos)
+            idx = 0
+            checked = 0
+            while checked < frames:
                 ok, frame = cap.read()
                 if not ok or frame is None:
-                    continue
-                hits = self.detect_in_image(frame)
-                if hits:
-                    result["frames_with_cats"] += 1
-                    result["cats"] = max(result["cats"], len(hits))
-                    top = max(hits, key=lambda h: h[0])
-                    if top[0] > result["confidence"]:
-                        result["confidence"] = round(top[0], 3)
-                        if save_crops_to is not None:
-                            _, x1, y1, x2, y2 = top
-                            h, w = frame.shape[:2]
-                            pad = 20
-                            best_crop = frame[
-                                max(0, y1 - pad):min(h, y2 + pad),
-                                max(0, x1 - pad):min(w, x2 + pad),
-                            ].copy()
+                    break                      # Ende des Clips
+                if idx % step == 0 and idx > 0:
+                    checked += 1
+                    hits = self.detect_in_image(frame)
+                    if hits:
+                        result["frames_with_cats"] += 1
+                        result["cats"] = max(result["cats"], len(hits))
+                        top = max(hits, key=lambda h: h[0])
+                        if top[0] > result["confidence"]:
+                            result["confidence"] = round(top[0], 3)
+                            if save_crops_to is not None:
+                                _, x1, y1, x2, y2 = top
+                                h, w = frame.shape[:2]
+                                pad = 20
+                                best_crop = frame[
+                                    max(0, y1 - pad):min(h, y2 + pad),
+                                    max(0, x1 - pad):min(w, x2 + pad),
+                                ].copy()
+                idx += 1
             cap.release()
+
+            result["frames_checked"] = checked
+            if checked == 0:
+                result["error"] = "kein Bild lesbar"
 
             # Ausschnitt sichern – Trainingsmaterial für eine spätere
             # Unterscheidung der einzelnen Tiere.
@@ -322,4 +332,9 @@ class DetectionStore:
 
     def put(self, clip_id, result: Dict) -> None:
         self._data[str(clip_id)] = result
+        self._save()
+
+    def clear(self) -> None:
+        """Alle Ergebnisse verwerfen – nach einer Änderung an der Erkennung."""
+        self._data = {}
         self._save()
