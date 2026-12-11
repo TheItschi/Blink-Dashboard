@@ -23,6 +23,23 @@ log = logging.getLogger(__name__)
 # COCO-Klassen
 COCO_CAT = 15
 COCO_PERSON = 0
+
+
+def sicher_schreiben(pfad: Path, inhalt: str) -> None:
+    """
+    Schreibt eine Datei vollständig oder gar nicht.
+
+    Erst in eine Nebendatei, dann umbenennen – das Umbenennen ist auf
+    allen gängigen Dateisystemen unteilbar. Wird der Container mitten im
+    Schreiben gestoppt, etwa beim Einspielen einer neuen Fassung, bleibt
+    sonst eine abgeschnittene Datei zurück, und beim nächsten Start sind
+    alle Ergebnisse verloren.
+    """
+    pfad = Path(pfad)
+    pfad.parent.mkdir(parents=True, exist_ok=True)
+    neben = pfad.with_suffix(pfad.suffix + ".neu")
+    neben.write_text(inhalt, encoding="utf-8")
+    os.replace(neben, pfad)
 COCO_DOG = 16
 INPUT_SIZE = 640
 
@@ -406,8 +423,7 @@ class DetectionStore:
             if len(self._data) > self.keep:
                 for k in sorted(self._data)[:len(self._data) - self.keep]:
                     self._data.pop(k, None)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(self._data, indent=1), encoding="utf-8")
+            sicher_schreiben(self.path, json.dumps(self._data, indent=1))
         except Exception as exc:
             log.warning("Erkennungs-Speicher nicht schreibbar: %s", exc)
 
@@ -882,7 +898,7 @@ class SzenenSpeicher:
     def zonen_setzen(self, kamera: str, zonen: List[List[int]]) -> None:
         daten = self.alle_zonen()
         daten[kamera] = [list(map(int, z)) for z in zonen]
-        self._zonen_datei.write_text(json.dumps(daten, indent=1), encoding="utf-8")
+        sicher_schreiben(self._zonen_datei, json.dumps(daten, indent=1))
         log.info("Zonen für '%s' gespeichert: %s", kamera, daten[kamera])
 
     # ---- Referenzbild ----------------------------------------------------

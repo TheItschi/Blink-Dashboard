@@ -60,9 +60,8 @@ class Melder:
         if not self._zustand_datei:
             return
         try:
-            self._zustand_datei.parent.mkdir(parents=True, exist_ok=True)
-            self._zustand_datei.write_text(json.dumps(self._zuletzt),
-                                           encoding="utf-8")
+            from catdetect import sicher_schreiben
+            sicher_schreiben(self._zustand_datei, json.dumps(self._zuletzt))
         except Exception as exc:
             log.debug("Sperrzeit nicht gesichert: %s", exc)
 

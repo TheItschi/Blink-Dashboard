@@ -68,8 +68,8 @@ class Trainingsdaten:
 
     def _speichern(self) -> None:
         try:
-            self._datei.write_text(json.dumps(self._daten, indent=1),
-                                   encoding="utf-8")
+            from catdetect import sicher_schreiben
+            sicher_schreiben(self._datei, json.dumps(self._daten, indent=1))
         except Exception as exc:
             log.warning("Kandidaten nicht speicherbar: %s", exc)
 
