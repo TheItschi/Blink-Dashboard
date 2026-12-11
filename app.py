@@ -2075,12 +2075,19 @@ async def api_training_beschriften(request: Request):
         raise HTTPException(status_code=404, detail="Trainingsteil nicht bereit")
     daten = await request.json()
     kennung = daten.get("kennung")
-    klasse = daten.get("klasse")
-    rahmen = daten.get("rahmen")
-    if not kennung or klasse is None:
-        raise HTTPException(status_code=400, detail="kennung und klasse nötig")
-    if not _training.beschriften(kennung, int(klasse), rahmen):
-        raise HTTPException(status_code=404, detail="Unbekannter Kandidat")
+    if not kennung:
+        raise HTTPException(status_code=400, detail="kennung nötig")
+
+    if "objekte" in daten:
+        # Mehrere Tiere im Bild – jedes mit eigener Klasse und eigenem Rahmen
+        if not _training.beschriften_mehrere(kennung, daten["objekte"] or []):
+            raise HTTPException(status_code=404, detail="Unbekannter Kandidat")
+    else:
+        klasse = daten.get("klasse")
+        if klasse is None:
+            raise HTTPException(status_code=400, detail="klasse oder objekte nötig")
+        if not _training.beschriften(kennung, int(klasse), daten.get("rahmen")):
+            raise HTTPException(status_code=404, detail="Unbekannter Kandidat")
     return JSONResponse({"ok": True, **_training.stand()})
 
 

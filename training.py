@@ -179,6 +179,41 @@ class Trainingsdaten:
                     bilder.append(b)
         return bilder
 
+    def beschriften_mehrere(self, kennung: str,
+                            objekte: List[Dict]) -> bool:
+        """
+        Beschriftet ein Bild mit beliebig vielen Objekten.
+
+        Nötig, weil zwei Katzen oder Katze und Mensch regelmäßig zusammen
+        im Bild sind. Eines davon wegzulassen wäre schädlich: Das Modell
+        lernte an der Stelle „hier ist nichts" und übersähe das Tier
+        künftig. Gerade gemischte Bilder sind die lehrreichsten, weil das
+        Modell an ihnen den Unterschied lernt.
+
+        objekte: [{"klasse": 0..2, "rahmen": [x, y, b, h]}, ...].
+        Leere Liste bedeutet „nichts drauf“ – ein Gegenbeispiel.
+        """
+        if kennung not in self._daten:
+            return False
+        sauber = []
+        for o in objekte:
+            try:
+                k = int(o["klasse"])
+                r = [int(v) for v in o["rahmen"]]
+            except (KeyError, TypeError, ValueError):
+                continue
+            if k >= 0 and len(r) == 4 and r[2] > 0 and r[3] > 0:
+                sauber.append({"klasse": k, "rahmen": r})
+        e = self._daten[kennung]
+        e["objekte"] = sauber
+        e["geprueft"] = True
+        # Für Anzeige und Statistik: die erste Klasse führt
+        e["klasse"] = sauber[0]["klasse"] if sauber else -1
+        if sauber:
+            e["rahmen"] = sauber[0]["rahmen"]
+        self._speichern()
+        return True
+
     def beschriften(self, kennung: str, klasse: Optional[int],
                     rahmen: Optional[List[int]] = None) -> bool:
         """
@@ -213,6 +248,12 @@ class Trainingsdaten:
                          if v.get("geprueft") and v.get("auto") != v.get("klasse"))
         je_klasse: Dict[str, int] = {}
         for v in fertig:
+            objekte = v.get("objekte")
+            if objekte:
+                for o in objekte:
+                    name = KLASSEN_ANZEIGE.get(o["klasse"], str(o["klasse"]))
+                    je_klasse[name] = je_klasse.get(name, 0) + 1
+                continue
             k = v["klasse"]
             if k == -1:
                 name = "nichts"
@@ -290,16 +331,25 @@ class Trainingsdaten:
             H, W = bild.shape[:2]
             shutil.copy2(quelle, arbeit / "images" / teil / v["bild"])
 
+            # Ein Bild kann mehrere Tiere zeigen; YOLO erwartet dann
+            # eine Zeile je Objekt.
+            objekte = v.get("objekte")
+            if objekte is None:
+                # Ältere Einträge mit nur einem Objekt
+                objekte = ([{"klasse": v["klasse"],
+                             "rahmen": v.get("rahmen") or v["vorschlag"]}]
+                           if v.get("klasse") is not None and v["klasse"] >= 0
+                           else [])
             zeilen = []
-            if v["klasse"] is not None and v["klasse"] >= 0:
-                x, y, w, h = v.get("rahmen") or v["vorschlag"]
+            for o in objekte:
+                x, y, w, h = o["rahmen"]
                 # YOLO erwartet Mittelpunkt und Maße, auf die Bildgröße bezogen
                 mx, my = (x + w / 2) / W, (y + h / 2) / H
                 bw, bh = w / W, h / H
                 if 0 < bw <= 1 and 0 < bh <= 1 and 0 <= mx <= 1 and 0 <= my <= 1:
-                    zeilen.append(f"{v['klasse']} {mx:.6f} {my:.6f} "
+                    zeilen.append(f"{o['klasse']} {mx:.6f} {my:.6f} "
                                   f"{bw:.6f} {bh:.6f}")
-            else:
+            if not zeilen:
                 zahl["ohne_tier"] += 1
 
             (arbeit / "labels" / teil / f"{Path(v['bild']).stem}.txt").write_text(
