@@ -128,6 +128,11 @@ CAT_MODELL_GROESSE = int(os.environ.get("CAT_MODELL_GROESSE", "960"))
 # derselben Art sind also dasselbe Tier, doppelt erfasst. Auf 0 stellen,
 # falls fremde Katzen mitgezählt werden sollen.
 CAT_EINE_JE_ART = os.environ.get("CAT_EINE_JE_ART", "1") not in ("0","false","no")
+# Namen der beiden Katzen für Anzeige und Meldungen. Das Modell kennt sie
+# als Klasse 0 und 1; wie sie heißen, ist reine Darstellung.
+KATZE_HELL  = os.environ.get("KATZE_HELL", "weiße Katze").strip() or "weiße Katze"
+KATZE_DUNKEL = os.environ.get("KATZE_DUNKEL", "graue Katze").strip() or "graue Katze"
+KLASSEN_NAMEN = {0: KATZE_HELL, 1: KATZE_DUNKEL, 2: "Mensch"}
 # Grenzwerte der Bewegungsauswertung, je nach Kamerahöhe anzupassen
 MOT_MIN_FLAECHE    = int(os.environ.get("MOT_MIN_FLAECHE", "250"))
 MOT_MAX_FLAECHE    = int(os.environ.get("MOT_MAX_FLAECHE", "20000"))
@@ -294,7 +299,7 @@ def _eigenes_modell_auswerten(data: bytes, crops_dir, prefix: str) -> Dict:
     """
     ergebnis = {"cats": 0, "confidence": 0.0, "frames_with_cats": 0,
                 "verfahren": f"eigenes Modell ({CAT_MODELL})"}
-    namen = {0: "weiße Katze", 1: "graue Katze", 2: "Mensch"}
+    namen = dict(KLASSEN_NAMEN)
     je_klasse: Dict[str, float] = {}
     try:
         import tempfile, cv2
@@ -1996,7 +2001,8 @@ async def api_cats_frames(clip_id: Optional[int] = None, nr: int = 1,
         import tempfile, cv2, numpy as np, math
         # Interessante Klassen: Tiere und Menschen
         if _cat_detector is not None and _cat_detector.ist_eigenes:
-            klassen = {0: "WEISSE KATZE", 1: "GRAUE KATZE", 2: "Mensch"}
+            klassen = {k: v.upper() if k <= 1 else v
+                       for k, v in KLASSEN_NAMEN.items()}
         else:
             klassen = {0: "Person", 14: "Vogel", 15: "KATZE", 16: "Hund",
                        17: "Pferd", 20: "Schaf", 21: "Kuh"}
@@ -2374,6 +2380,12 @@ async def api_training_datensatz():
                             detail="Noch nicht erzeugt – erst /api/training/export")
     return FileResponse(str(pfad), media_type="application/zip",
                         filename="katzen_datensatz.zip")
+
+
+@app.get("/api/katzennamen")
+async def api_katzennamen():
+    """Wie die Klassen heißen – für die Beschriftung der Oberflächen."""
+    return JSONResponse({str(k): v for k, v in KLASSEN_NAMEN.items()})
 
 
 @app.get("/api/cats/treffer")

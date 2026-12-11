@@ -32,10 +32,15 @@ log = logging.getLogger("blink.training")
 # Klassen des eigenen Modells. Menschen werden mittrainiert, damit das
 # Modell sie von sich aus unterscheidet – der bisherige Umweg über eine
 # zweite Erkennung entfällt damit.
+# Technische Namen im Datensatz – die stehen im trainierten Modell und
+# dürfen sich nicht ändern, sonst passt ein später nachtrainiertes Modell
+# nicht mehr zu einem früheren.
 KLASSEN = ["weisse_katze", "graue_katze", "mensch"]
+
+# Anzeigenamen: frei wählbar, etwa die Rufnamen der eigenen Tiere.
 KLASSEN_ANZEIGE = {
-    0: "weiße Katze",
-    1: "graue Katze",
+    0: os.environ.get("KATZE_HELL", "weiße Katze").strip() or "weiße Katze",
+    1: os.environ.get("KATZE_DUNKEL", "graue Katze").strip() or "graue Katze",
     2: "Mensch",
 }
 
@@ -325,14 +330,15 @@ class Trainingsdaten:
 
     @staticmethod
     def _empfehlung(je_klasse: Dict[str, int], nacht: int) -> str:
-        katzen = (je_klasse.get("weiße Katze", 0) + je_klasse.get("graue Katze", 0))
+        katzen = (je_klasse.get(KLASSEN_ANZEIGE[0], 0)
+                  + je_klasse.get(KLASSEN_ANZEIGE[1], 0))
         if katzen < 80:
             return (f"Noch zu wenig: {katzen} Katzenbilder. Für einen ersten "
                     f"Versuch sind 150 bis 200 sinnvoll, je Katze mindestens 60.")
         if nacht < 40:
             return (f"Nachtaufnahmen fehlen ({nacht}). Ohne sie bleibt das "
                     f"Modell nachts blind – etwa ein Drittel sollten es sein.")
-        knapp = [n for n in ("weiße Katze", "graue Katze")
+        knapp = [n for n in (KLASSEN_ANZEIGE[0], KLASSEN_ANZEIGE[1])
                  if je_klasse.get(n, 0) < 60]
         if knapp:
             return f"Zu wenig Bilder für: {', '.join(knapp)} (je 60 anstreben)."

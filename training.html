@@ -135,7 +135,19 @@
 </main>
 
 <script>
-const KLASSEN = { 0:"weiße Katze", 1:"graue Katze", 2:"Mensch", "-1":"nichts" };
+// Namen kommen vom Server, damit sie an einer Stelle gepflegt werden
+let KLASSEN = { 0:"weiße Katze", 1:"graue Katze", 2:"Mensch", "-1":"nichts" };
+fetch('/api/katzennamen').then(r => r.ok ? r.json() : null).then(n => {
+  if (n) { KLASSEN = { ...KLASSEN, ...n }; beschriftungAnpassen(); }
+}).catch(()=>{});
+function beschriftungAnpassen() {
+  document.querySelectorAll('[data-klasse]').forEach(e => {
+    const k = e.dataset.klasse;
+    const kbd = e.querySelector('kbd');
+    e.textContent = KLASSEN[k] || e.textContent;
+    if (kbd) e.prepend(kbd);
+  });
+}
 let aktuell = null, bildMasse = null;
 // Bereits festgehaltene Tiere dieses Bildes. Ein Bild kann mehrere zeigen –
 // zwei Katzen, oder Katze und Mensch.
@@ -156,8 +168,8 @@ function standZeigen(s) {
     `<span>vorbeschriftet <b>${s.vorbeschriftet||0}</b></span>` +
     `<span>geprüft <b>${s.geprueft||0}</b></span>` +
     (s.uebersprungen ? `<span>übersprungen <b>${s.uebersprungen}</b></span>` : '') +
-    `<span>weiß <b>${k["weiße Katze"]||0}</b></span>` +
-    `<span>grau <b>${k["graue Katze"]||0}</b></span>` +
+    `<span>${KLASSEN[0]} <b>${k[KLASSEN[0]]||0}</b></span>` +
+    `<span>${KLASSEN[1]} <b>${k[KLASSEN[1]]||0}</b></span>` +
     `<span>Mensch <b>${k["Mensch"]||0}</b></span>` +
     `<span>ohne Tier <b>${k["nichts"]||0}</b></span>` +
     `<span>Nacht <b>${s.nachtaufnahmen_beschriftet||0}</b></span>` +
@@ -215,8 +227,8 @@ async function naechster() {
     <p class="vorschlag">Vorschlag: <b>${KLASSEN[d.vorschlag] ?? '—'}</b> ${marke}${nacht}
        <span style="color:var(--grau)"> &middot; ${d.kamera||''}</span></p>
     <div class="tasten">
-      <button data-k="0"><kbd>1</kbd>weiße Katze</button>
-      <button data-k="1"><kbd>2</kbd>graue Katze</button>
+      <button data-k="0" data-klasse="0"><kbd>1</kbd>${KLASSEN[0]}</button>
+      <button data-k="1" data-klasse="1"><kbd>2</kbd>${KLASSEN[1]}</button>
       <button data-k="2"><kbd>3</kbd>Mensch</button>
       <button data-k="-1"><kbd>0</kbd>nichts</button>
       <button data-k="-2" title="Kommt nicht in den Datensatz"><kbd>S</kbd>überspringen</button>
