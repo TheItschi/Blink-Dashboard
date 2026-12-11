@@ -294,13 +294,48 @@ def _eigenes_modell_auswerten(data: bytes, crops_dir, prefix: str) -> Dict:
             auswahl = sorted(auswahl)[:CAT_FRAMES + 2]
 
             bester = None       # (Konfidenz, Bildnummer, Rahmen, Klasse)
+            meiste: List[str] = []   # Klassen des ergiebigsten Bildes
+
             for nr in auswahl:
+                # Erst alle Funde dieses Bildes sammeln, dann überlappende
+                # zusammenführen: Dieselbe Katze wird gelegentlich sowohl
+                # als weiß wie als grau gemeldet, und nur die stärkere
+                # Deutung darf zählen.
+                funde = []
                 for klasse, name in namen.items():
                     for conf, x1, y1, x2, y2 in _cat_detector.detect_in_image(
                             bilder[nr], want_class=klasse):
-                        je_klasse[name] = max(je_klasse.get(name, 0.0), conf)
-                        if klasse <= 1 and (bester is None or conf > bester[0]):
-                            bester = (conf, nr, (x1, y1, x2, y2), name)
+                        funde.append((conf, klasse, name, x1, y1, x2, y2))
+                funde.sort(reverse=True, key=lambda f: f[0])
+
+                behalten = []
+                for f in funde:
+                    _, _, _, x1, y1, x2, y2 = f
+                    doppelt = False
+                    for g in behalten:
+                        gx1, gy1, gx2, gy2 = g[3:]
+                        ux1, uy1 = max(x1, gx1), max(y1, gy1)
+                        ux2, uy2 = min(x2, gx2), min(y2, gy2)
+                        if ux2 > ux1 and uy2 > uy1:
+                            schnitt = (ux2 - ux1) * (uy2 - uy1)
+                            klein = min((x2 - x1) * (y2 - y1),
+                                        (gx2 - gx1) * (gy2 - gy1))
+                            if klein and schnitt / klein > 0.5:
+                                doppelt = True
+                                break
+                    if not doppelt:
+                        behalten.append(f)
+
+                tiere = [f for f in behalten if f[1] <= 1]
+                if len(tiere) > len(meiste):
+                    # Die Zahl der Tiere in einem einzelnen Bild ist die
+                    # Zahl der Tiere – nicht die Summe über den ganzen Clip.
+                    meiste = [f[2] for f in tiere]
+                for conf, klasse, name, x1, y1, x2, y2 in behalten:
+                    je_klasse[name] = max(je_klasse.get(name, 0.0), conf)
+                    if klasse <= 1 and (bester is None or conf > bester[0]):
+                        bester = (conf, nr, (x1, y1, x2, y2), name)
+
             ergebnis["frames_checked"] = len(auswahl)
             ergebnis["bilder_im_clip"] = len(bilder)
 
@@ -328,9 +363,12 @@ def _eigenes_modell_auswerten(data: bytes, crops_dir, prefix: str) -> Dict:
         ergebnis["error"] = str(exc)
         return ergebnis
 
-    katzen = [n for n in ("weiße Katze", "graue Katze") if n in je_klasse]
-    ergebnis["cats"] = len(katzen)
-    ergebnis["welche"] = katzen
+    ergebnis["cats"] = len(meiste)
+    # Mehrfach dieselbe Art im selben Bild zusammenfassen: "2x graue Katze"
+    ergebnis["welche"] = sorted(set(meiste), key=meiste.index)
+    if len(meiste) > len(set(meiste)):
+        ergebnis["welche"] = [f"{meiste.count(n)}x {n}" if meiste.count(n) > 1
+                              else n for n in sorted(set(meiste), key=meiste.index)]
     if je_klasse:
         ergebnis["je_klasse"] = {k: round(v, 3) for k, v in je_klasse.items()}
         ergebnis["confidence"] = round(
