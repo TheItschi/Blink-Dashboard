@@ -17,6 +17,7 @@ import json
 import logging
 import time
 import urllib.parse
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -112,8 +113,19 @@ class Melder:
     def _post(self, url: str, daten: bytes, kopf: Dict[str, str],
               zeitlimit: int = 20):
         req = urllib.request.Request(url, data=daten, headers=kopf)
-        with urllib.request.urlopen(req, timeout=zeitlimit) as ant:
-            return ant.read()
+        try:
+            with urllib.request.urlopen(req, timeout=zeitlimit) as ant:
+                return ant.read()
+        except urllib.error.HTTPError as fehler:
+            # Den Antworttext mitgeben: Die Dienste schreiben dort hinein,
+            # was ihnen an der Anfrage nicht passt. Ohne ihn bleibt nur
+            # eine nackte Zahl, mit der sich nichts anfangen lässt.
+            try:
+                text = fehler.read().decode("utf-8", "replace")[:400]
+            except Exception:
+                text = ""
+            raise RuntimeError(
+                f"HTTP {fehler.code}" + (f" – {text}" if text else "")) from None
 
     def _telegram(self, text: str, bild: Optional[Path]) -> None:
         token = self.kanal.get("telegram_token")
