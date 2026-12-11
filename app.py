@@ -123,6 +123,11 @@ CAT_METHOD         = os.environ.get("CAT_METHOD", "bewegung").lower()
 # die Perspektive, beide Katzen und die Nachtaufnahmen.
 CAT_MODELL         = os.environ.get("CAT_MODELL", "").strip()
 CAT_MODELL_GROESSE = int(os.environ.get("CAT_MODELL_GROESSE", "960"))
+# Jede Katzenart höchstens einmal je Clip. Zwei Tiere derselben Art kann
+# es im Haushalt nicht geben – eine weiße und eine graue –, zwei Rahmen
+# derselben Art sind also dasselbe Tier, doppelt erfasst. Auf 0 stellen,
+# falls fremde Katzen mitgezählt werden sollen.
+CAT_EINE_JE_ART = os.environ.get("CAT_EINE_JE_ART", "1") not in ("0","false","no")
 # Grenzwerte der Bewegungsauswertung, je nach Kamerahöhe anzupassen
 MOT_MIN_FLAECHE    = int(os.environ.get("MOT_MIN_FLAECHE", "250"))
 MOT_MAX_FLAECHE    = int(os.environ.get("MOT_MAX_FLAECHE", "20000"))
@@ -352,9 +357,10 @@ def _eigenes_modell_auswerten(data: bytes, crops_dir, prefix: str) -> Dict:
 
                 behalten = []
                 for f in funde:
-                    _, _, _, x1, y1, x2, y2 = f
+                    _, klasse, _, x1, y1, x2, y2 = f
                     doppelt = False
                     for g in behalten:
+                        gklasse = g[1]
                         gx1, gy1, gx2, gy2 = g[3:]
                         ux1, uy1 = max(x1, gx1), max(y1, gy1)
                         ux2, uy2 = min(x2, gx2), min(y2, gy2)
@@ -365,8 +371,32 @@ def _eigenes_modell_auswerten(data: bytes, crops_dir, prefix: str) -> Dict:
                             if klein and schnitt / klein > 0.5:
                                 doppelt = True
                                 break
+                        # Zwei Rahmen derselben Art dicht beieinander sind
+                        # ein Tier, das doppelt erfasst wurde – etwa Kopf
+                        # und Rumpf getrennt. Zwei verschiedene Tiere halten
+                        # Abstand, schon weil sie Platz brauchen.
+                        if klasse == gklasse:
+                            mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+                            gmx, gmy = (gx1 + gx2) / 2, (gy1 + gy2) / 2
+                            breite = max(x2 - x1, gx2 - gx1)
+                            hoehe = max(y2 - y1, gy2 - gy1)
+                            if (abs(mx - gmx) < breite * 0.9
+                                    and abs(my - gmy) < hoehe * 0.9):
+                                doppelt = True
+                                break
                     if not doppelt:
                         behalten.append(f)
+
+                if CAT_EINE_JE_ART:
+                    # Je Art nur den besten Rahmen behalten
+                    gesehen = set()
+                    einmalig = []
+                    for f in behalten:          # nach Zuversicht sortiert
+                        if f[1] in gesehen:
+                            continue
+                        gesehen.add(f[1])
+                        einmalig.append(f)
+                    behalten = einmalig
 
                 tiere = [f for f in behalten if f[1] <= 1]
                 if len(tiere) > len(meiste):
