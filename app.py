@@ -987,6 +987,8 @@ async def dashboard(request: Request, days: int = 30):
         for v in videos:
             det = _cat_store.get(v.get("_clip_id"))
             v["_cats"] = det.get("cats", 0) if det else None   # None = noch nicht untersucht
+            # Mit eigenem Modell steht fest, welche Katze es war
+            v["_welche"] = det.get("welche") if det else None
 
     return templates.TemplateResponse(
         request=request,
@@ -1630,6 +1632,27 @@ async def api_cats_test(clip_id: Optional[int] = None, nr: int = 1,
     if not data:
         raise HTTPException(status_code=502, detail="Clip konnte nicht geladen werden")
 
+    # Mit eigenem Modell genügt ein schlanker Durchlauf: Es erkennt die
+    # Tiere unmittelbar, ohne Feldzerlegung und ohne Schwellwertreihe.
+    # Die ausführliche Variante darunter stammt aus der Zeit des
+    # allgemeinen Modells und braucht auf der CPU mehrere Minuten.
+    if _cat_detector is not None and _cat_detector.ist_eigenes:
+        import time as _zeit
+        t0 = _zeit.time()
+        async with _cat_lock:
+            r = await asyncio.to_thread(_eigenes_modell_auswerten, data, None, "")
+        dauer = _zeit.time() - t0
+        return JSONResponse({
+            "clip_id": v.get("_clip_id"),
+            "kamera": v.get("device_name"),
+            "zeit": v.get("_ts_display"),
+            "groesse_kb": round(len(data) / 1024),
+            "modell": CAT_MODELL,
+            "dauer_sekunden": round(dauer, 1),
+            "je_bild_ms": round(dauer * 1000 / max(1, r.get("frames_checked", 1))),
+            "ergebnis": r,
+        })
+
     # Bewegungsauswertung – das eingestellte Hauptverfahren
     bewegung = {}
     if _cat_motion is not None:
@@ -1756,8 +1779,11 @@ async def api_cats_frames(clip_id: Optional[int] = None, nr: int = 1,
     def _bauen() -> bytes:
         import tempfile, cv2, numpy as np, math
         # Interessante Klassen: Tiere und Menschen
-        klassen = {0: "Person", 14: "Vogel", 15: "KATZE", 16: "Hund",
-                   17: "Pferd", 20: "Schaf", 21: "Kuh"}
+        if _cat_detector is not None and _cat_detector.ist_eigenes:
+            klassen = {0: "WEISSE KATZE", 1: "GRAUE KATZE", 2: "Mensch"}
+        else:
+            klassen = {0: "Person", 14: "Vogel", 15: "KATZE", 16: "Hund",
+                       17: "Pferd", 20: "Schaf", 21: "Kuh"}
         alt = _cat_detector.confidence
         _cat_detector.confidence = schwelle
         tmp = None
@@ -1769,7 +1795,8 @@ async def api_cats_frames(clip_id: Optional[int] = None, nr: int = 1,
             step = max(1, total // (frames + 1)) if total > 0 else 8
             # Bewegungsfunde vorab bestimmen, um sie einzeichnen zu können
             bewegt = {}
-            if _cat_motion is not None:
+            if _cat_motion is not None and not (
+                    _cat_detector is not None and _cat_detector.ist_eigenes):
                 mr = _cat_motion.analyze_video(
                     data, 40, None, "",
                     _cat_detector if MOT_PERSONENFILTER else None)
@@ -1784,7 +1811,10 @@ async def api_cats_frames(clip_id: Optional[int] = None, nr: int = 1,
                 if i % step == 0:
                     n += 1
                     for cls, name in klassen.items():
-                        if aufteilung and aufteilung.lower() not in ("aus", "off", "0"):
+                        if _cat_detector.ist_eigenes:
+                            # Eigenes Modell: direkt, ohne Felder
+                            treffer = _cat_detector.detect_in_image(fr, want_class=cls)
+                        elif aufteilung and aufteilung.lower() not in ("aus", "off", "0"):
                             try:
                                 sp, _, ze = aufteilung.lower().partition("x")
                                 treffer = _cat_detector.detect_tiled(
