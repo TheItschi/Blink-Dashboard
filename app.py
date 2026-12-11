@@ -293,13 +293,32 @@ def _eigenes_modell_auswerten(data: bytes, crops_dir, prefix: str) -> Dict:
                     auswahl.append(nr)
             auswahl = sorted(auswahl)[:CAT_FRAMES + 2]
 
+            bester = None       # (Konfidenz, Bildnummer, Rahmen, Klasse)
             for nr in auswahl:
                 for klasse, name in namen.items():
-                    for conf, *_ in _cat_detector.detect_in_image(
+                    for conf, x1, y1, x2, y2 in _cat_detector.detect_in_image(
                             bilder[nr], want_class=klasse):
                         je_klasse[name] = max(je_klasse.get(name, 0.0), conf)
+                        if klasse <= 1 and (bester is None or conf > bester[0]):
+                            bester = (conf, nr, (x1, y1, x2, y2), name)
             ergebnis["frames_checked"] = len(auswahl)
             ergebnis["bilder_im_clip"] = len(bilder)
+
+            # Ausschnitt sichern: Damit lässt sich hinterher auf einen Blick
+            # prüfen, ob das Modell richtig lag, ohne jeden Clip zu öffnen.
+            if bester is not None and crops_dir is not None:
+                conf, nr, (x1, y1, x2, y2), name = bester
+                H, W = bilder[nr].shape[:2]
+                rand = 25
+                aus = bilder[nr][max(0, y1 - rand):min(H, y2 + rand),
+                                 max(0, x1 - rand):min(W, x2 + rand)]
+                if aus.size:
+                    try:
+                        crops_dir.mkdir(parents=True, exist_ok=True)
+                        cv2.imwrite(str(crops_dir / f"{prefix}.jpg"), aus,
+                                    [cv2.IMWRITE_JPEG_QUALITY, 90])
+                    except Exception as exc:
+                        log.debug("Ausschnitt nicht gesichert: %s", exc)
         finally:
             try:
                 os.unlink(tmp)
@@ -2015,6 +2034,14 @@ async def api_training_stand():
                          **_training.stand()})
 
 
+@app.get("/treffer", response_class=HTMLResponse)
+async def seite_treffer(request: Request):
+    if not is_logged_in():
+        return RedirectResponse("/", status_code=302)
+    return templates.TemplateResponse(request=request, name="treffer.html",
+                                      context={})
+
+
 @app.get("/training", response_class=HTMLResponse)
 async def seite_training(request: Request):
     if not is_logged_in():
@@ -2177,6 +2204,74 @@ async def api_training_datensatz():
                             detail="Noch nicht erzeugt – erst /api/training/export")
     return FileResponse(str(pfad), media_type="application/zip",
                         filename="katzen_datensatz.zip")
+
+
+@app.get("/api/cats/treffer")
+async def api_cats_treffer(limit: int = 300, nur_offen: bool = False):
+    """
+    Alle erkannten Katzen mit gespeichertem Ausschnitt, neueste zuerst.
+    Grundlage für die Übersichtsseite, auf der sich die Erkennung
+    beurteilen lässt, ohne jeden Clip einzeln zu öffnen.
+    """
+    if _cat_store is None:
+        raise HTTPException(status_code=404, detail="Erkennung nicht aktiv")
+    liste = []
+    for v in _video_cache:
+        det = _cat_store.get(v.get("_clip_id"))
+        if not det or not det.get("cats"):
+            continue
+        kennung = f"{(v.get('device_name') or '').replace(' ', '_')}_{v.get('_clip_id')}"
+        urteil = (det.get("urteil") if isinstance(det, dict) else None)
+        if nur_offen and urteil:
+            continue
+        liste.append({
+            "clip_id": v.get("_clip_id"),
+            "kamera": v.get("device_name"),
+            "zeit": v.get("_ts_display"),
+            "anzahl": det.get("cats"),
+            "welche": det.get("welche") or [],
+            "konfidenz": det.get("confidence"),
+            "ausschnitt": f"/api/cats/ausschnitt/{kennung}",
+            "urteil": urteil,
+        })
+        if len(liste) >= limit:
+            break
+    richtig = sum(1 for x in liste if x["urteil"] == "richtig")
+    falsch = sum(1 for x in liste if x["urteil"] == "falsch")
+    return JSONResponse({
+        "treffer": liste,
+        "gesamt": len(liste),
+        "beurteilt": richtig + falsch,
+        "richtig": richtig,
+        "falsch": falsch,
+        "quote": round(100 * richtig / (richtig + falsch)) if (richtig + falsch) else None,
+    })
+
+
+@app.get("/api/cats/ausschnitt/{kennung}")
+async def api_cats_ausschnitt(kennung: str):
+    pfad = CROPS_DIR / f"{kennung}.jpg"
+    if not pfad.exists():
+        raise HTTPException(status_code=404)
+    return FileResponse(str(pfad), media_type="image/jpeg")
+
+
+@app.post("/api/cats/urteil")
+async def api_cats_urteil(request: Request):
+    """Hält fest, ob ein Treffer richtig war – als Grundlage für die Quote."""
+    if _cat_store is None:
+        raise HTTPException(status_code=404, detail="Erkennung nicht aktiv")
+    daten = await request.json()
+    clip_id = daten.get("clip_id")
+    urteil = daten.get("urteil")
+    if urteil not in ("richtig", "falsch", None):
+        raise HTTPException(status_code=400, detail="urteil: richtig | falsch")
+    det = _cat_store.get(clip_id)
+    if det is None:
+        raise HTTPException(status_code=404, detail="Unbekannter Clip")
+    det["urteil"] = urteil
+    _cat_store.put(clip_id, det)
+    return JSONResponse({"ok": True})
 
 
 @app.post("/api/cats/rescan")

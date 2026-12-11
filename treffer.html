@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Treffer prüfen – Blink Dashboard</title>
+<style>
+  :root { --bg:#14161a; --feld:#1d2026; --rand:#2c313a; --text:#e6e8ec;
+          --grau:#9aa1ad; --gruen:#3fb950; --rot:#f85149; --blau:#58a6ff;
+          --gelb:#d29922; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;
+         padding:env(safe-area-inset-top) env(safe-area-inset-right)
+                 env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  header { display:flex; align-items:center; gap:14px; flex-wrap:wrap;
+           padding:12px 16px; background:var(--feld);
+           border-bottom:1px solid var(--rand); position:sticky; top:0; z-index:5; }
+  h1 { font-size:17px; margin:0; font-weight:600; }
+  .zurueck { color:var(--blau); text-decoration:none; }
+  .stand { margin-left:auto; display:flex; gap:14px; flex-wrap:wrap;
+           color:var(--grau); font-size:13px; }
+  .stand b { color:var(--text); }
+  main { padding:16px; }
+  .gitter { display:grid; gap:12px;
+            grid-template-columns:repeat(auto-fill,minmax(190px,1fr)); }
+  .kachel { background:var(--feld); border:1px solid var(--rand);
+            border-radius:10px; overflow:hidden; }
+  .kachel.richtig { border-color:var(--gruen); }
+  .kachel.falsch  { border-color:var(--rot); opacity:.55; }
+  .kachel img { width:100%; height:150px; object-fit:cover; display:block;
+                background:#000; cursor:zoom-in; }
+  .kachel .kopf { padding:7px 9px 0; font-size:12px; color:var(--grau);
+                  display:flex; justify-content:space-between; gap:6px; }
+  .kachel .wer { padding:2px 9px 7px; font-size:13px; font-weight:600; }
+  .kachel .knoepfe { display:flex; border-top:1px solid var(--rand); }
+  .kachel .knoepfe button { flex:1; background:none; border:0; color:var(--grau);
+                            padding:8px; font-size:16px; cursor:pointer; }
+  .kachel .knoepfe button:first-child { border-right:1px solid var(--rand); }
+  .kachel .knoepfe button:hover { background:#262b33; }
+  .kachel .knoepfe .ja.an  { color:var(--gruen); background:rgba(63,185,80,.12); }
+  .kachel .knoepfe .nein.an { color:var(--rot); background:rgba(248,81,73,.12); }
+  .leer { color:var(--grau); text-align:center; padding:50px 20px; }
+  .lupe { position:fixed; inset:0; background:rgba(0,0,0,.85); display:none;
+          align-items:center; justify-content:center; z-index:50; cursor:zoom-out; }
+  .lupe.an { display:flex; }
+  .lupe img { max-width:92vw; max-height:92vh; }
+  .hinweis { color:var(--grau); font-size:13px; margin:0 0 14px; }
+</style>
+</head>
+<body>
+<header>
+  <a class="zurueck" href="/dashboard">&larr; Dashboard</a>
+  <h1>Treffer prüfen</h1>
+  <div class="stand" id="stand"></div>
+</header>
+<main>
+  <p class="hinweis">Jeder Ausschnitt ist eine erkannte Katze. Daumen hoch,
+     wenn dort wirklich eine ist, Daumen runter sonst – daraus ergibt sich
+     die tatsächliche Trefferquote. Klick aufs Bild vergrößert.</p>
+  <div class="gitter" id="gitter"><div class="leer">Lade …</div></div>
+</main>
+<div class="lupe" id="lupe"><img id="lupenbild" alt=""></div>
+
+<script>
+async function laden() {
+  const r = await fetch('/api/cats/treffer');
+  if (!r.ok) { document.getElementById('gitter').innerHTML =
+      '<div class="leer">Nicht verfügbar.</div>'; return; }
+  const d = await r.json();
+  standZeigen(d);
+  const g = document.getElementById('gitter');
+  if (!d.treffer.length) {
+    g.innerHTML = '<div class="leer">Keine Treffer mit Ausschnitt.<br>' +
+      'Ausschnitte entstehen erst bei neu untersuchten Clips – ' +
+      'einmal neu durchlaufen lassen.</div>';
+    return;
+  }
+  g.innerHTML = d.treffer.map(t => `
+    <div class="kachel ${t.urteil||''}" data-id="${t.clip_id}">
+      <img src="${t.ausschnitt}" loading="lazy" alt=""
+           onerror="this.parentElement.remove()">
+      <div class="kopf"><span>${t.zeit||''}</span><span>${(t.konfidenz*100).toFixed(0)}%</span></div>
+      <div class="wer">${t.welche.length ? t.welche.join(' + ') : t.anzahl + ' Katze(n)'}</div>
+      <div class="knoepfe">
+        <button class="ja ${t.urteil==='richtig'?'an':''}" title="stimmt">&#128077;</button>
+        <button class="nein ${t.urteil==='falsch'?'an':''}" title="keine Katze">&#128078;</button>
+      </div>
+    </div>`).join('');
+
+  g.querySelectorAll('.kachel').forEach(k => {
+    const id = Number(k.dataset.id);
+    k.querySelector('img').onclick = e => {
+      document.getElementById('lupenbild').src = e.target.src;
+      document.getElementById('lupe').classList.add('an');
+    };
+    k.querySelector('.ja').onclick   = () => urteilen(k, id, 'richtig');
+    k.querySelector('.nein').onclick = () => urteilen(k, id, 'falsch');
+  });
+}
+
+async function urteilen(kachel, clip_id, urteil) {
+  // Nochmaliges Drücken hebt die Bewertung wieder auf
+  const schon = kachel.classList.contains(urteil);
+  const neu = schon ? null : urteil;
+  await fetch('/api/cats/urteil', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ clip_id: clip_id, urteil: neu })
+  });
+  kachel.classList.remove('richtig','falsch');
+  if (neu) kachel.classList.add(neu);
+  kachel.querySelector('.ja').classList.toggle('an', neu === 'richtig');
+  kachel.querySelector('.nein').classList.toggle('an', neu === 'falsch');
+  const r = await fetch('/api/cats/treffer');
+  if (r.ok) standZeigen(await r.json());
+}
+
+function standZeigen(d) {
+  document.getElementById('stand').innerHTML =
+    `<span>Treffer <b>${d.gesamt}</b></span>` +
+    `<span>beurteilt <b>${d.beurteilt}</b></span>` +
+    `<span style="color:var(--gruen)">richtig <b>${d.richtig}</b></span>` +
+    `<span style="color:var(--rot)">falsch <b>${d.falsch}</b></span>` +
+    (d.quote !== null ? `<span>Quote <b>${d.quote}%</b></span>` : '');
+}
+
+document.getElementById('lupe').onclick = e =>
+  e.currentTarget.classList.remove('an');
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') document.getElementById('lupe').classList.remove('an');
+});
+laden();
+</script>
+</body>
+</html>

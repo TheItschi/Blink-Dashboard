@@ -19,6 +19,7 @@ COPY training.py .
 COPY login.html .
 COPY dashboard.html .
 COPY training.html .
+COPY treffer.html .
 COPY favicon.svg .
 COPY apple-touch-icon.png .
 
