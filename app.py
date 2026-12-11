@@ -2274,6 +2274,92 @@ async def api_cats_urteil(request: Request):
     return JSONResponse({"ok": True})
 
 
+@app.post("/api/cats/fehler_uebernehmen")
+async def api_cats_fehler_uebernehmen():
+    """
+    Übernimmt alle als falsch markierten Treffer als Gegenbeispiele in die
+    Trainingsdaten.
+
+    Das schließt den Kreis: Was das Modell fälschlich für eine Katze hält,
+    ist genau das Bild, das ihm beim Training gefehlt hat. Als Gegenbeispiel
+    beschriftet und nachtrainiert, macht es denselben Fehler nicht wieder.
+    Die Bilder werden sofort als „nichts“ beschriftet und geprüft markiert –
+    du hast sie ja bereits beurteilt.
+    """
+    if _cat_store is None or _training is None:
+        raise HTTPException(status_code=404, detail="Nicht bereit")
+
+    import cv2, tempfile
+    uebernommen, uebersprungen = 0, 0
+    for v in list(_video_cache):
+        det = _cat_store.get(v.get("_clip_id"))
+        if not det or det.get("urteil") != "falsch":
+            continue
+        if det.get("ins_training"):
+            uebersprungen += 1
+            continue
+        try:
+            sync_module = _blink.sync.get(v.get("_sync_name", ""))
+            item = v.get("_item")
+            if sync_module is None or item is None:
+                continue
+            data = await _fetch_clip_bytes(sync_module, item)
+            if not data:
+                continue
+
+            def _ablegen(daten: bytes, kamera: str, clip_id) -> int:
+                with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+                    f.write(daten); tmp = f.name
+                try:
+                    cap = cv2.VideoCapture(tmp)
+                    bilder = []
+                    while len(bilder) < 40:
+                        ok, fr = cap.read()
+                        if not ok:
+                            break
+                        bilder.append(fr)
+                    cap.release()
+                    if not bilder:
+                        return 0
+                    # Zwei Bilder reichen; mehr vom selben Fehlgriff bringt
+                    # dem Training nichts und verzerrt die Mischung.
+                    n = 0
+                    for nr in (len(bilder) // 3, 2 * len(bilder) // 3):
+                        kennung = _training.aufnehmen(
+                            bilder[nr], kamera, f"{clip_id}_neg{nr}",
+                            (0, 0, 10, 10),
+                            nacht=_ist_nachtaufnahme(bilder[nr]))
+                        if kennung:
+                            # Direkt als Gegenbeispiel festhalten
+                            _training.vorschlag_merken(kennung, -1, True)
+                            _training.beschriften_mehrere(kennung, [])
+                            n += 1
+                    return n
+                finally:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+
+            async with _cat_lock:
+                n = await asyncio.to_thread(
+                    _ablegen, data, v.get("device_name", ""), v.get("_clip_id"))
+            if n:
+                det["ins_training"] = True
+                _cat_store.put(v.get("_clip_id"), det)
+                uebernommen += n
+        except Exception as exc:
+            log.debug("Fehltreffer nicht übernommen: %s", exc)
+
+    return JSONResponse({
+        "uebernommen": uebernommen,
+        "schon_vorher": uebersprungen,
+        "hinweis": "Als Gegenbeispiele in den Trainingsdaten. Für einen "
+                   "zweiten Trainingslauf unter /training ausgeben lassen.",
+        **_training.stand(),
+    })
+
+
 @app.post("/api/cats/rescan")
 async def api_cats_rescan(alle: bool = False):
     """

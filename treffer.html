@@ -58,6 +58,12 @@
   <p class="hinweis">Jeder Ausschnitt ist eine erkannte Katze. Daumen hoch,
      wenn dort wirklich eine ist, Daumen runter sonst – daraus ergibt sich
      die tatsächliche Trefferquote. Klick aufs Bild vergrößert.</p>
+  <p id="weiter" style="display:none;margin:0 0 16px">
+    <button id="btnFehler" style="background:#262b33;color:var(--text);
+            border:1px solid var(--rand);border-radius:7px;padding:9px 14px;
+            font-size:14px;cursor:pointer">Fehltreffer ins Training übernehmen</button>
+    <span class="hinweis" id="weiterinfo" style="margin-left:10px"></span>
+  </p>
   <div class="gitter" id="gitter"><div class="leer">Lade …</div></div>
 </main>
 <div class="lupe" id="lupe"><img id="lupenbild" alt=""></div>
@@ -122,7 +128,33 @@ function standZeigen(d) {
     `<span style="color:var(--gruen)">richtig <b>${d.richtig}</b></span>` +
     `<span style="color:var(--rot)">falsch <b>${d.falsch}</b></span>` +
     (d.quote !== null ? `<span>Quote <b>${d.quote}%</b></span>` : '');
+  // Der Knopf lohnt erst, wenn es etwas zu übernehmen gibt
+  const w = document.getElementById('weiter');
+  if (w) {
+    w.style.display = d.falsch ? 'block' : 'none';
+    document.getElementById('weiterinfo').textContent = d.falsch
+      ? `${d.falsch} Fehltreffer werden als Gegenbeispiele abgelegt – `
+        + `genau die Bilder, die dem Modell gefehlt haben.` : '';
+  }
 }
+
+document.getElementById('btnFehler').onclick = async (e) => {
+  e.target.disabled = true;
+  e.target.textContent = 'Übernehme …';
+  try {
+    const r = await fetch('/api/cats/fehler_uebernehmen', {method:'POST'});
+    const a = await r.json();
+    document.getElementById('weiterinfo').innerHTML =
+      `${a.uebernommen} Bilder übernommen. Insgesamt ${a.gesamt} Kandidaten, ` +
+      `davon ${a.je_klasse && a.je_klasse['nichts'] || 0} ohne Tier. ` +
+      `<a href="/training" style="color:var(--blau)">weiter zum Training</a>`;
+  } catch (err) {
+    document.getElementById('weiterinfo').textContent = 'Fehlgeschlagen: ' + err.message;
+  } finally {
+    e.target.disabled = false;
+    e.target.textContent = 'Fehltreffer ins Training übernehmen';
+  }
+};
 
 document.getElementById('lupe').onclick = e =>
   e.currentTarget.classList.remove('an');
