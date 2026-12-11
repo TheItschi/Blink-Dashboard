@@ -95,6 +95,13 @@
     </div>
     <div class="fortschritt"><i id="balken"></i></div>
     <p class="hinweis" id="jobtext">Schritt&nbsp;3 ist das Durchsehen unten.</p>
+    <p class="hinweis" id="empfehlung"></p>
+    <p id="holen" style="display:none;margin:10px 0 0">
+      <a id="holenlink" href="/api/training/datensatz.zip" class="haupt"
+         style="display:inline-block;padding:9px 14px;border-radius:7px;
+                text-decoration:none">Datensatz herunterladen</a>
+      <span class="hinweis" id="holeninfo" style="margin-left:10px"></span>
+    </p>
 
     <div id="zurueckfeld">
       <div class="zrow">
@@ -156,7 +163,8 @@ function standZeigen(s) {
     `<span>Nacht <b>${s.nachtaufnahmen_beschriftet||0}</b></span>` +
     (s.geprueft ? `<span>korrigiert <b>${s.davon_korrigiert||0}</b>` +
        ` (${Math.round(100*(s.davon_korrigiert||0)/s.geprueft)}%)</span>` : '');
-  if (s.empfehlung) document.getElementById('jobtext').textContent = s.empfehlung;
+  const emp = document.getElementById('empfehlung');
+  if (emp) emp.textContent = s.empfehlung || '';
 }
 
 async function standHolen() {
@@ -381,12 +389,20 @@ document.getElementById('btnVLM').onclick = async () => {
 };
 document.getElementById('btnExport').onclick = async () => {
   document.getElementById('jobtext').textContent = 'Erzeuge Datensatz…';
-  const a = await hole('/api/training/export', {method:'POST'});
-  if (a.fehler) { document.getElementById('jobtext').textContent = a.fehler; return; }
-  document.getElementById('jobtext').innerHTML =
-    `Fertig: ${a.training} zum Training, ${a.pruefung} zum Prüfen, ` +
-    `${a.ohne_tier} Gegenbeispiele. ` +
-    `<a href="/api/training/datensatz.zip" style="color:var(--blau)">herunterladen</a>`;
+  try {
+    const a = await hole('/api/training/export', {method:'POST'});
+    if (a.fehler) { document.getElementById('jobtext').textContent = a.fehler; return; }
+    document.getElementById('jobtext').textContent = 'Datensatz erzeugt.';
+    // Eigener Bereich, damit die Empfehlung ihn nicht überschreibt
+    document.getElementById('holen').style.display = 'block';
+    document.getElementById('holeninfo').textContent =
+      `${a.training} zum Training, ${a.pruefung} zum Prüfen, ` +
+      `${a.ohne_tier} ohne Tier.`;
+    document.getElementById('holenlink').href =
+      '/api/training/datensatz.zip?t=' + Date.now();
+  } catch (e) {
+    document.getElementById('jobtext').textContent = 'Fehlgeschlagen: ' + e.message;
+  }
 };
 document.getElementById('btnAbbruch').onclick = () =>
   fetch('/api/training/abbrechen', {method:'POST'});
