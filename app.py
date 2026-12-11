@@ -150,6 +150,13 @@ CAT_BATCH_SIZE       = int(os.environ.get("CAT_BATCH_SIZE", "10"))
 # Meldungsflut, wenn beim ersten Start der Altbestand nachgeholt wird.
 CAT_NOTIFY_MAX_AGE_MIN = int(os.environ.get("CAT_NOTIFY_MAX_AGE_MIN", "15"))
 
+# ── Meldung aufs Telefon ──────────────────────────────────────────
+# Weg: telegram | ntfy | waha | threema | aus
+MELDE_WEG      = os.environ.get("MELDE_WEG", "").strip().lower()
+# Sperrzeit je Katze: Ein Besuch löst mehrere Clips an beiden Kameras aus.
+MELDE_SPERRE_MIN = int(os.environ.get("MELDE_SPERRE_MIN", "10"))
+MELDE_MIT_BILD   = os.environ.get("MELDE_MIT_BILD", "1") not in ("0","false","no")
+
 DOMOTICZ_URL       = os.environ.get("DOMOTICZ_URL", "").strip()
 DOMOTICZ_CAT_IDX   = os.environ.get("DOMOTICZ_CAT_IDX", "").strip()
 DOMOTICZ_TEXT_IDX  = os.environ.get("DOMOTICZ_TEXT_IDX", "").strip()
@@ -167,12 +174,14 @@ _sammel_job   = {"laeuft": False, "fertig": 0, "gesamt": 0, "neu": 0, "meldung":
 _vlm_job      = {"laeuft": False, "fertig": 0, "gesamt": 0, "fehler": 0, "meldung": ""}
 _cat_store    = None
 _cat_notifier = None
+_melder       = None
 _cat_lock     = asyncio.Lock()   # Auswertung serialisieren (CPU-gebunden)
 
 
 def _init_cat_detection() -> None:
     """Richtet Erkennung, Ergebnisspeicher und Domoticz-Meldung ein."""
     global _cat_detector, _cat_motion, _cat_store, _cat_notifier, _cat_szenen
+    global _melder
     if not CAT_DETECTION:
         log.info("Katzenerkennung ist abgeschaltet (CAT_DETECTION=0).")
         return
@@ -190,6 +199,26 @@ def _init_cat_detection() -> None:
             min_strecke=MOT_MIN_STRECKE, schwelle=MOT_SCHWELLE,
         )
         _cat_szenen   = SzenenSpeicher(DATA_DIR / "szene")
+        from melden import Melder
+        globals()["_melder"] = Melder(
+            weg=MELDE_WEG, sperre_minuten=MELDE_SPERRE_MIN,
+            zustand=DATA_DIR / "melde_sperre.json",
+            telegram_token=os.environ.get("TELEGRAM_TOKEN"),
+            telegram_chat=os.environ.get("TELEGRAM_CHAT"),
+            ntfy_url=os.environ.get("NTFY_URL"),
+            ntfy_thema=os.environ.get("NTFY_THEMA"),
+            ntfy_token=os.environ.get("NTFY_TOKEN"),
+            waha_url=os.environ.get("WAHA_URL"),
+            waha_chat=os.environ.get("WAHA_CHAT"),
+            waha_session=os.environ.get("WAHA_SESSION"),
+            waha_key=os.environ.get("WAHA_KEY"),
+            threema_from=os.environ.get("THREEMA_FROM"),
+            threema_to=os.environ.get("THREEMA_TO"),
+            threema_secret=os.environ.get("THREEMA_SECRET"),
+        )
+        if _melder.aktiv:
+            log.info("Meldungen über %s, Sperrzeit %d Minuten.",
+                     MELDE_WEG, MELDE_SPERRE_MIN)
         from training import Trainingsdaten
         globals()["_training"] = Trainingsdaten(DATA_DIR / "training")
         _cat_store    = DetectionStore(DATA_DIR / "cat_detections.json")
@@ -895,10 +924,27 @@ async def analyze_new_clips(max_clips: int = None) -> int:
                 # Nur frische Sichtungen melden. Beim ersten Lauf wird der
                 # gesamte Bestand nachgeholt – ohne diese Grenze käme für
                 # jeden alten Clip eine Domoticz-Meldung.
-                if _cat_notifier is not None and _is_recent(v, CAT_NOTIFY_MAX_AGE_MIN):
-                    await _cat_notifier.notify(
-                        result["cats"], camera, result.get("created_at", "")
-                    )
+                if _is_recent(v, CAT_NOTIFY_MAX_AGE_MIN):
+                    if _cat_notifier is not None:
+                        await _cat_notifier.notify(
+                            result["cats"], camera, result.get("created_at", "")
+                        )
+                    if _melder is not None and _melder.aktiv:
+                        welche = result.get("welche") or []
+                        text = (f"{' und '.join(welche)} auf der Terrasse"
+                                if welche else
+                                f"{result['cats']} Katze(n) auf der Terrasse")
+                        text += f"\n{camera}, {result.get('created_at', '')}"
+                        bild = (CROPS_DIR /
+                                f"{camera.replace(' ', '_')}_{clip_id}.jpg")
+                        antwort = await asyncio.to_thread(
+                            _melder.melden, text, welche,
+                            bild if (MELDE_MIT_BILD and bild.exists()) else None)
+                        if antwort.get("gesendet"):
+                            log.info("Gemeldet: %s", text.replace("\n", " – "))
+                        elif antwort.get("grund") != "Sperrzeit läuft noch":
+                            log.warning("Meldung nicht zugestellt: %s",
+                                        antwort.get("grund"))
         except Exception as exc:
             log.warning("Analyse von Clip %s fehlgeschlagen: %s", clip_id, exc)
 
@@ -2396,6 +2442,29 @@ async def api_cats_fehler_uebernehmen():
                    "zweiten Trainingslauf unter /training ausgeben lassen.",
         **_training.stand(),
     })
+
+
+@app.post("/api/melden/probe")
+async def api_melden_probe():
+    """Verschickt eine Probemeldung – ohne Rücksicht auf die Sperrzeit."""
+    if _melder is None or not _melder.aktiv:
+        raise HTTPException(
+            status_code=404,
+            detail="Kein Meldeweg eingestellt (MELDE_WEG in der .env)")
+    # Für die Probe das jüngste vorhandene Katzenbild mitschicken
+    bild = None
+    if MELDE_MIT_BILD and CROPS_DIR.exists():
+        bilder = sorted(CROPS_DIR.glob("*.jpg"),
+                        key=lambda p: p.stat().st_mtime, reverse=True)
+        bild = bilder[0] if bilder else None
+    sperre, _melder.sperre = _melder.sperre, 0
+    try:
+        antwort = await asyncio.to_thread(
+            _melder.melden, "Probemeldung vom Blink-Dashboard", [], bild)
+    finally:
+        _melder.sperre = sperre
+    return JSONResponse({**antwort, "weg": MELDE_WEG,
+                         "mit_bild": bild is not None})
 
 
 @app.post("/api/cats/rescan")

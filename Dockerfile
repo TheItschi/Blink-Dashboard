@@ -16,6 +16,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py .
 COPY catdetect.py .
 COPY training.py .
+COPY melden.py .
 COPY login.html .
 COPY dashboard.html .
 COPY training.html .
