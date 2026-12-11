@@ -151,7 +151,11 @@ function standZeigen(s) {
     (s.uebersprungen ? `<span>übersprungen <b>${s.uebersprungen}</b></span>` : '') +
     `<span>weiß <b>${k["weiße Katze"]||0}</b></span>` +
     `<span>grau <b>${k["graue Katze"]||0}</b></span>` +
-    `<span>Nacht <b>${s.nachtaufnahmen_beschriftet||0}</b></span>`;
+    `<span>Mensch <b>${k["Mensch"]||0}</b></span>` +
+    `<span>ohne Tier <b>${k["nichts"]||0}</b></span>` +
+    `<span>Nacht <b>${s.nachtaufnahmen_beschriftet||0}</b></span>` +
+    (s.geprueft ? `<span>korrigiert <b>${s.davon_korrigiert||0}</b>` +
+       ` (${Math.round(100*(s.davon_korrigiert||0)/s.geprueft)}%)</span>` : '');
   if (s.empfehlung) document.getElementById('jobtext').textContent = s.empfehlung;
 }
 

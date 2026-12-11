@@ -453,14 +453,31 @@ Training
 --------
 ZIP entpacken, dann im entpackten Ordner:
 
-  yolo detect train data=data.yaml model=yolo11n.pt epochs=120 imgsz=960 batch=8 patience=30
+  yolo detect train data=data.yaml model=yolo11s.pt epochs=250 imgsz=960 batch=8 ^
+       patience=60 degrees=8 scale=0.5 fliplr=0.5 mosaic=1.0 close_mosaic=25
+
+(unter Windows setzt ^ die Zeile fort; alles in eine Zeile geht auch)
 
 Zu den Werten:
+  yolo11s    statt des kleinsten yolo11n: Bei wenigen hundert Bildern ist
+             nicht die Modellgroesse der Engpass, sondern die Datenmenge,
+             und s erkennt kleine Objekte deutlich besser. Auf der GPU
+             kostet das kaum Zeit. Fuer den Container spaeter ist auch s
+             noch schnell genug.
   imgsz=960  hoeher als die uebliche 640, weil die Tiere im Bild klein sind.
              Bei 640 verliert eine Katze auf der Terrasse zu viel Flaeche.
-  epochs=120 mit patience=30: bricht von selbst ab, wenn es nicht besser wird.
+  epochs=250 mit patience=60: Bei wenigen Bildern braucht es mehr
+             Durchlaeufe; der Lauf bricht von selbst ab, sobald es nicht
+             mehr besser wird.
   batch=8    passt auf eine GTX 1080 Ti mit 11 GB bei imgsz=960. Reicht der
              Speicher nicht, auf 4 verringern.
+  degrees/scale/fliplr/mosaic  verdrehen, skalieren und spiegeln die Bilder
+             beim Training. Das ist bei diesem Datensatz wichtiger als
+             sonst: Alle Aufnahmen zeigen dieselben zwei Kameras und
+             dieselbe Terrasse, das Modell wuerde sich sonst Einzelheiten
+             der Szene merken statt zu lernen, wie eine Katze aussieht.
+             close_mosaic=25 schaltet das Zusammensetzen fuer die letzten
+             25 Durchlaeufe ab, damit es am Ende auf echten Bildern uebt.
 
 Zwei Grafikkarten nutzen:
   yolo detect train data=data.yaml model=yolo11n.pt epochs=120 imgsz=960 batch=16 device=0,1
@@ -472,9 +489,16 @@ Zahlen erscheinen am Ende auf der Konsole. Aussagekraeftig ist mAP50 je
 Klasse: ueber 0,8 ist gut, unter 0,6 fehlen Daten – meist bei der Klasse
 mit den wenigsten Bildern oder bei den Nachtaufnahmen.
 
+Ein Blick lohnt auch auf runs/detect/train/val_batch0_pred.jpg: Dort
+sieht man, was das Modell auf den Pruefbildern erkannt hat. Falsche
+Rahmen sind dort schneller zu verstehen als in jeder Kennzahl.
+
 Umwandeln fuer das Dashboard
 ----------------------------
   yolo export model=runs/detect/train/weights/best.pt format=onnx imgsz=960 opset=12
+
+Wichtig: best.pt, nicht last.pt – das ist der Stand mit dem besten
+Ergebnis auf den Pruefbildern, nicht der zuletzt gerechnete.
 
 Die entstandene best.onnx in den Ordner data/models des Dashboards legen,
 umbenannt nach eigenes.onnx, und in docker-compose.yml setzen:
