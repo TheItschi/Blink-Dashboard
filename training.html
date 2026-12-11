@@ -82,7 +82,9 @@
       <button id="btnSammeln">1 &middot; Kandidaten sammeln</button>
       <button id="btnVLM">2 &middot; Vorbeschriften lassen</button>
       <button id="btnExport">4 &middot; Datensatz ausgeben</button>
-      <button id="btnAbbruch" style="margin-left:auto">Abbrechen</button>
+      <button id="btnZurueck" title="Beschriftungen verwerfen"
+              style="margin-left:auto">Zurücksetzen …</button>
+      <button id="btnAbbruch">Abbrechen</button>
     </div>
     <div class="fortschritt"><i id="balken"></i></div>
     <p class="hinweis" id="jobtext">Schritt&nbsp;3 ist das Durchsehen unten.</p>
@@ -355,6 +357,25 @@ document.getElementById('btnExport').onclick = async () => {
 };
 document.getElementById('btnAbbruch').onclick = () =>
   fetch('/api/training/abbrechen', {method:'POST'});
+
+document.getElementById('btnZurueck').onclick = async () => {
+  const wahl = prompt(
+    'Was soll verworfen werden?\n\n' +
+    '1 = eigene Beschriftungen (Vorschläge bleiben, alles neu durchsehen)\n' +
+    '2 = auch die Vorschläge (Schritt 2 läuft dann neu)\n' +
+    '3 = nur die übersprungenen zurückholen\n' +
+    '4 = alles, auch die gesammelten Bilder\n\n' +
+    'Zahl eingeben:', '1');
+  const was = {1:'pruefungen', 2:'vorschlaege', 3:'uebersprungene', 4:'alles'}[wahl];
+  if (!was) return;
+  if (was === 'alles' && !confirm('Wirklich alle gesammelten Bilder löschen?')) return;
+  const a = await hole('/api/training/zuruecksetzen?was=' + was, {method:'POST'});
+  document.getElementById('jobtext').textContent =
+    `Zurückgesetzt: ${a.betroffen} Kandidaten (${a.was}).`;
+  standZeigen(a);
+  gemerkt = []; wartetAufKlasse = false;
+  naechster().catch(()=>{});
+};
 
 let verfolger = null;
 function verfolgen() {

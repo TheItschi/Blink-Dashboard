@@ -235,6 +235,53 @@ class Trainingsdaten:
         self._speichern()
         return True
 
+    def zuruecksetzen(self, was: str = "pruefungen") -> Dict:
+        """
+        Setzt Beschriftungen zurück, ohne die gesammelten Bilder zu verlieren.
+
+        was="pruefungen"    – eigene Entscheidungen verwerfen, die Vorschläge
+                              des Vision-Modells bleiben stehen; alles kommt
+                              erneut in die Prüfliste.
+        was="vorschlaege"   – zusätzlich die Vorschläge verwerfen, sodass
+                              Schritt 2 neu laufen kann (etwa nach einem
+                              Wechsel des Modells oder der Fragestellung).
+        was="uebersprungene" – nur die mit S beiseitegelegten zurückholen.
+        was="alles"         – Kandidaten samt Bildern löschen, also von vorn.
+        """
+        betroffen = 0
+        if was == "alles":
+            betroffen = len(self._daten)
+            self._daten = {}
+            for p in self.bilder_dir.glob("*.jpg"):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        elif was == "uebersprungene":
+            for v in self._daten.values():
+                if v.get("klasse") == -2:
+                    v["klasse"] = v.get("auto")
+                    v["geprueft"] = False
+                    v.pop("objekte", None)
+                    betroffen += 1
+        else:
+            for v in self._daten.values():
+                if was == "vorschlaege":
+                    v["auto"] = None
+                    v["auto_sicher"] = False
+                    v.pop("auto_roh", None)
+                    v["klasse"] = None
+                elif v.get("geprueft"):
+                    # Der Vorschlag gilt wieder, die eigene Entscheidung fällt weg
+                    v["klasse"] = v.get("auto")
+                v["geprueft"] = False
+                v.pop("objekte", None)
+                v.pop("rahmen", None)
+                betroffen += 1
+        self._speichern()
+        log.info("Zurückgesetzt (%s): %d Kandidaten", was, betroffen)
+        return {"was": was, "betroffen": betroffen, **self.stand()}
+
     def stand(self) -> Dict:
         gesamt = len(self._daten)
         fertig = [v for v in self._daten.values()

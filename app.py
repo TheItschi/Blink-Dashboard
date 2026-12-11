@@ -2091,6 +2091,18 @@ async def api_training_beschriften(request: Request):
     return JSONResponse({"ok": True, **_training.stand()})
 
 
+@app.post("/api/training/zuruecksetzen")
+async def api_training_zuruecksetzen(was: str = "pruefungen"):
+    """Beschriftungen verwerfen – siehe Trainingsdaten.zuruecksetzen."""
+    if _training is None:
+        raise HTTPException(status_code=404, detail="Trainingsteil nicht bereit")
+    if was not in ("pruefungen", "vorschlaege", "uebersprungene", "alles"):
+        raise HTTPException(
+            status_code=400,
+            detail="was: pruefungen | vorschlaege | uebersprungene | alles")
+    return JSONResponse(await asyncio.to_thread(_training.zuruecksetzen, was))
+
+
 @app.post("/api/training/export")
 async def api_training_export():
     if _training is None:
