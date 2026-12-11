@@ -418,12 +418,29 @@ class DetectionStore:
         return self._data.get(str(clip_id))
 
     def put(self, clip_id, result: Dict) -> None:
+        # Ein bereits gefälltes Urteil überlebt die Neuauswertung
+        alt = self._data.get(str(clip_id)) or {}
+        for feld in ("urteil", "ins_training"):
+            if isinstance(alt, dict) and alt.get(feld) and feld not in result:
+                result[feld] = alt[feld]
         self._data[str(clip_id)] = result
         self._save()
 
     def clear(self) -> None:
-        """Alle Ergebnisse verwerfen – nach einer Änderung an der Erkennung."""
-        self._data = {}
+        """
+        Erkennungsergebnisse verwerfen, damit der Bestand neu untersucht
+        wird – nach einer Änderung an der Erkennung.
+
+        Eigene Urteile über Treffer bleiben erhalten: Die sind von Hand
+        vergeben und wären beim nächsten Durchlauf nicht wiederherstellbar.
+        """
+        behalten = {}
+        for kennung, eintrag in self._data.items():
+            if isinstance(eintrag, dict) and eintrag.get("urteil"):
+                behalten[kennung] = {"urteil": eintrag["urteil"]}
+                if eintrag.get("ins_training"):
+                    behalten[kennung]["ins_training"] = True
+        self._data = behalten
         self._save()
 
 
