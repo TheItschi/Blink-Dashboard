@@ -66,6 +66,13 @@
   .fertig { text-align:center; padding:40px 20px; color:var(--grau); }
   code { background:#0d1117; padding:2px 6px; border-radius:4px;
          font:13px ui-monospace,monospace; }
+  #zurueckfeld { display:none; margin-top:14px; padding-top:14px;
+                 border-top:1px solid var(--rand); }
+  #zurueckfeld.offen { display:block; }
+  .zrow { display:flex; gap:12px; align-items:flex-start; padding:7px 0; }
+  .zrow button { min-width:210px; }
+  .zrow span { color:var(--grau); font-size:13px; padding-top:9px; }
+  .warnung { border-color:var(--rot); color:var(--rot); }
 </style>
 </head>
 <body>
@@ -88,6 +95,28 @@
     </div>
     <div class="fortschritt"><i id="balken"></i></div>
     <p class="hinweis" id="jobtext">Schritt&nbsp;3 ist das Durchsehen unten.</p>
+
+    <div id="zurueckfeld">
+      <div class="zrow">
+        <button data-was="pruefungen">Eigene Beschriftungen</button>
+        <span>Deine Entscheidungen fallen weg, die Vorschläge bleiben.
+              Alles kommt wieder in die Prüfliste.</span>
+      </div>
+      <div class="zrow">
+        <button data-was="vorschlaege">Auch die Vorschläge</button>
+        <span>Zusätzlich die Antworten des Vision-Modells verwerfen,
+              damit Schritt&nbsp;2 neu laufen kann.</span>
+      </div>
+      <div class="zrow">
+        <button data-was="uebersprungene">Nur die übersprungenen</button>
+        <span>Holt die mit <kbd>S</kbd> beiseitegelegten Bilder zurück.</span>
+      </div>
+      <div class="zrow">
+        <button data-was="alles" class="warnung">Alles, auch die Bilder</button>
+        <span>Kandidaten und gesammelte Standbilder löschen. Deine Clips
+              bleiben unberührt – die liegen auf dem Sync&nbsp;Module.</span>
+      </div>
+    </div>
   </div>
 
   <div class="karte" id="pruefkarte">
@@ -358,24 +387,30 @@ document.getElementById('btnExport').onclick = async () => {
 document.getElementById('btnAbbruch').onclick = () =>
   fetch('/api/training/abbrechen', {method:'POST'});
 
-document.getElementById('btnZurueck').onclick = async () => {
-  const wahl = prompt(
-    'Was soll verworfen werden?\n\n' +
-    '1 = eigene Beschriftungen (Vorschläge bleiben, alles neu durchsehen)\n' +
-    '2 = auch die Vorschläge (Schritt 2 läuft dann neu)\n' +
-    '3 = nur die übersprungenen zurückholen\n' +
-    '4 = alles, auch die gesammelten Bilder\n\n' +
-    'Zahl eingeben:', '1');
-  const was = {1:'pruefungen', 2:'vorschlaege', 3:'uebersprungene', 4:'alles'}[wahl];
-  if (!was) return;
-  if (was === 'alles' && !confirm('Wirklich alle gesammelten Bilder löschen?')) return;
-  const a = await hole('/api/training/zuruecksetzen?was=' + was, {method:'POST'});
-  document.getElementById('jobtext').textContent =
-    `Zurückgesetzt: ${a.betroffen} Kandidaten (${a.was}).`;
-  standZeigen(a);
-  gemerkt = []; wartetAufKlasse = false;
-  naechster().catch(()=>{});
-};
+document.getElementById('btnZurueck').onclick = () =>
+  document.getElementById('zurueckfeld').classList.toggle('offen');
+
+document.querySelectorAll('#zurueckfeld button').forEach(b => b.onclick = async () => {
+  const was = b.dataset.was;
+  // Nur beim unwiderruflichen Fall nachfragen; die anderen lassen sich
+  // durch erneutes Durchsehen wiederherstellen.
+  if (was === 'alles' &&
+      !confirm('Alle gesammelten Standbilder löschen?\n\n' +
+               'Die Blink-Clips bleiben erhalten, Schritt 1 kann sie neu holen.'))
+    return;
+  b.disabled = true;
+  try {
+    const a = await hole('/api/training/zuruecksetzen?was=' + was, {method:'POST'});
+    document.getElementById('jobtext').textContent =
+      `Zurückgesetzt: ${a.betroffen} Kandidaten (${a.was}).`;
+    standZeigen(a);
+    document.getElementById('zurueckfeld').classList.remove('offen');
+    gemerkt = []; wartetAufKlasse = false;
+    naechster().catch(()=>{});
+  } catch (e) {
+    document.getElementById('jobtext').textContent = 'Fehlgeschlagen: ' + e.message;
+  } finally { b.disabled = false; }
+});
 
 let verfolger = null;
 function verfolgen() {
