@@ -218,3 +218,18 @@ betreiben und nicht ungeschützt ins Internet stellen.
 Die Katzenerkennung nutzt YOLO-Modellgewichte von Ultralytics, die unter
 AGPL-3.0 stehen; das Modell wird zur Laufzeit geladen und ist nicht Teil
 dieses Repositorys.
+
+
+### Einstellungen
+
+Alle Einstellungen stehen in einer Datei `.env` neben der
+`docker-compose.yml`. Vorlage kopieren und anpassen:
+
+```
+copy .env.beispiel .env      # Windows
+cp .env.beispiel .env        # Linux, macOS
+```
+
+Die `.env` wird von Git ignoriert und bei Aktualisierungen nicht
+überschrieben – eigene Werte und Zugangsdaten bleiben also erhalten.
+

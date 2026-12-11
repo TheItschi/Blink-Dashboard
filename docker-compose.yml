@@ -3,59 +3,18 @@ services:
     build: .
     container_name: blink-dashboard
     ports:
-      - "9999:9999"
+      - "${PORT:-9999}:9999"
     volumes:
       # Gesamtes data/-Verzeichnis einbinden – bleibt beim Neustart erhalten
       - ./data:/app/data
+    # Alle Einstellungen stehen in der Datei .env daneben, nicht hier.
+    # So bleiben eigene Werte erhalten, wenn diese Datei durch eine neue
+    # Fassung ersetzt wird – und Zugangsdaten geraten nicht ins Repository.
+    # Vorlage: .env.beispiel nach .env kopieren und anpassen.
+    env_file:
+      - path: .env
+        required: false
     environment:
       - DATA_DIR=/app/data
-      # Zeitzone für die Anzeige der Aufnahmezeiten (Blink liefert UTC).
-      # Auf die eigene Zone anpassen, z.B. Europe/Vienna, America/New_York.
-      - TZ=Europe/Berlin
-
-      # ── Katzenerkennung ──────────────────────────────────
-      # Untersucht neue Clips auf Katzen. CAT_DETECTION=0 schaltet sie ab.
-      - CAT_DETECTION=1
-      # Nur diese Kameras auswerten (leer = alle), kommagetrennt:
-      # - CAT_CAMERAS=Terrasse von links,Terrasse von rechts
-      # Erkennungsschwelle 0..1 – niedriger = empfindlicher, mehr Fehlalarme
-      # Verfahren: bewegung (Normalfall) | modell | beides
-      - CAT_METHOD=bewegung
-      # Nach dem Training: auf "modell" stellen und das eigene ONNX
-      # in data/models legen. Die Filter unten werden dann nicht mehr gebraucht.
-      # - CAT_MODELL=eigenes.onnx
-      # - CAT_MODELL_GROESSE=960
-      # Lokales Vision-Modell, das die Trainingsdaten vorbeschriftet.
-      # Wird nur fuer diesen einen Durchlauf gebraucht, nicht im Betrieb.
-      - VLM_URL=http://192.168.100.128:11434
-      - VLM_MODELL=unsloth/gemma-4-26B-A4B-it-GGUF:MXFP4_MOE
-      # Grenzwerte der Bewegungsauswertung, je nach Kamerahöhe anzupassen:
-      # MOT_MAX_HOEHE trennt Katze von Mensch, MOT_MIN_STRECKE hält
-      # wehendes Gras heraus, MOT_MIN_BODEN blendet den oberen Bildteil aus.
-      - MOT_MIN_FLAECHE=250
-      - MOT_MAX_FLAECHE=20000
-      - MOT_MAX_HOEHE=170
-      - MOT_MIN_STRECKE=45
-      - MOT_MIN_BODEN=0.25
-      # Menschen per Objekterkennung ausschliessen (kostet ca. 5 s je Clip)
-      - MOT_PERSONENFILTER=1
-      - CAT_CONFIDENCE=0.35
-      # Ausschnitte erkannter Katzen sichern (Trainingsmaterial für später)
-      - CAT_SAVE_CROPS=1
-      # Takt der Analyse und Clips je Durchlauf (begrenzt die Last)
-      - CAT_INTERVAL_SECONDS=30
-      - CAT_BATCH_SIZE=10
-      # Nur Sichtungen aus diesem Zeitfenster an Domoticz melden – verhindert
-      # eine Meldungsflut, wenn der Altbestand nachgeholt wird.
-      - CAT_NOTIFY_MAX_AGE_MIN=15
-
-      # ── Meldung an Domoticz (optional) ───────────────────
-      # Virtuellen Schalter anlegen und dessen IDX eintragen.
-      # Zum automatischen Ausschalten am Gerät "Off Delay" setzen.
-      # - DOMOTICZ_URL=http://192.168.1.100:8080
-      # - DOMOTICZ_CAT_IDX=1234
-      # Optional ein Text-Gerät für Details (Anzahl, Kamera, Uhrzeit):
-      # - DOMOTICZ_TEXT_IDX=1235
-      # - DOMOTICZ_USER=
-      # - DOMOTICZ_PASSWORD=
+      - TZ=${TZ:-Europe/Berlin}
     restart: unless-stopped

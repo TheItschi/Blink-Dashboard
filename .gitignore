@@ -35,7 +35,8 @@ uv.lock
 # ── Umgebungsvariablen ────────────────────────────────────
 .env
 .env.*
-!.env.example
+# Die Vorlage gehört ins Repository, die ausgefüllte .env nicht
+!.env.beispiel
 
 # ── IDE / Editor ──────────────────────────────────────────
 .idea/
