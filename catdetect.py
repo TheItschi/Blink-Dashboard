@@ -184,6 +184,49 @@ class CatDetector:
             for i in np.array(idx).flatten()
         ]
 
+    def detect_alle(self, img_bgr, klassen=None) -> Dict[int, List[Tuple]]:
+        """
+        Alle gesuchten Klassen in einem einzigen Durchlauf.
+
+        Das Modell rechnet ohnehin sämtliche Klassen aus; sie einzeln
+        abzufragen heißt, dieselbe Rechnung mehrfach anzustellen. Bei drei
+        Klassen kostet das auf der CPU das Dreifache – bei knapp zwei
+        Sekunden je Durchlauf fällt das sofort auf.
+        """
+        if not self._load():
+            return {}
+        np, cv2 = self._np, self._cv2
+        klassen = list(klassen or [COCO_CAT])
+
+        canvas, r, dx, dy = self._letterbox(img_bgr)
+        blob = canvas[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32) / 255.0
+        out = self._sess.run(None, {self._iname: blob})[0]
+        pred = out[0].T if out.shape[1] < out.shape[2] else out[0]
+
+        ergebnis: Dict[int, List[Tuple]] = {}
+        for klasse in klassen:
+            scores = pred[:, 4 + klasse]
+            keep = scores > self.confidence
+            if not keep.any():
+                continue
+            boxes, werte = pred[keep, :4], scores[keep]
+            cx, cy, bw, bh = boxes.T
+            x1 = (cx - bw / 2 - dx) / r
+            y1 = (cy - bh / 2 - dy) / r
+            x2 = (cx + bw / 2 - dx) / r
+            y2 = (cy + bh / 2 - dy) / r
+            idx = cv2.dnn.NMSBoxes(
+                np.stack([x1, y1, x2 - x1, y2 - y1], 1).tolist(),
+                werte.tolist(), self.confidence, 0.45,
+            )
+            if len(idx) == 0:
+                continue
+            ergebnis[klasse] = [
+                (float(werte[i]), int(x1[i]), int(y1[i]), int(x2[i]), int(y2[i]))
+                for i in np.array(idx).flatten()
+            ]
+        return ergebnis
+
     def detect_tiled(self, img_bgr, want_class: int = COCO_CAT,
                      spalten: int = 3, zeilen: int = 2,
                      ueberlappung: float = 0.2) -> List[Tuple]:
@@ -541,7 +584,8 @@ class MotionDetector:
                       personen_pruefer: Optional["CatDetector"] = None,
                       personen_schwelle: float = 0.30,
                       personen_min_hoehe: int = 110,
-                      referenz: Optional["np.ndarray"] = None) -> Dict:
+                      referenz: Optional["np.ndarray"] = None,
+                      bilder_fertig: Optional[List] = None) -> Dict:
         """
         Untersucht einen Clip auf bewegte Tiere.
 
@@ -571,14 +615,19 @@ class MotionDetector:
                 f.write(video_bytes)
                 tmp = f.name
 
-            cap = cv2.VideoCapture(tmp)
-            bilder = []
-            while len(bilder) < max_frames:
-                ok, fr = cap.read()
-                if not ok or fr is None:
-                    break
-                bilder.append(fr)
-            cap.release()
+            if bilder_fertig is not None:
+                # Schon eingelesen – ein Clip muss nicht zweimal dekodiert
+                # werden, nur weil zwei Verfahren ihn ansehen.
+                bilder = list(bilder_fertig)[:max_frames]
+            else:
+                cap = cv2.VideoCapture(tmp)
+                bilder = []
+                while len(bilder) < max_frames:
+                    ok, fr = cap.read()
+                    if not ok or fr is None:
+                        break
+                    bilder.append(fr)
+                cap.release()
 
             if len(bilder) < 3:
                 ergebnis["error"] = f"nur {len(bilder)} Bilder im Clip"

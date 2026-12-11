@@ -313,7 +313,7 @@ def _eigenes_modell_auswerten(data: bytes, crops_dir, prefix: str) -> Dict:
             auswahl: List[int] = []
             if _cat_motion is not None:
                 try:
-                    bewegt = _cat_motion.analyze_video(data)
+                    bewegt = _cat_motion.analyze_video(data, bilder_fertig=bilder)
                     for st in bewegt.get("stellen", [])[:3]:
                         nr = min(st["bild"], len(bilder) - 1)
                         if nr not in auswahl:
@@ -337,10 +337,12 @@ def _eigenes_modell_auswerten(data: bytes, crops_dir, prefix: str) -> Dict:
                 # als weiß wie als grau gemeldet, und nur die stärkere
                 # Deutung darf zählen.
                 funde = []
-                for klasse, name in namen.items():
-                    for conf, x1, y1, x2, y2 in _cat_detector.detect_in_image(
-                            bilder[nr], want_class=klasse):
-                        funde.append((conf, klasse, name, x1, y1, x2, y2))
+                # Alle drei Klassen in einem Durchlauf: Das Modell rechnet
+                # sie ohnehin gemeinsam aus.
+                for klasse, treffer in _cat_detector.detect_alle(
+                        bilder[nr], klassen=namen.keys()).items():
+                    for conf, x1, y1, x2, y2 in treffer:
+                        funde.append((conf, klasse, namen[klasse], x1, y1, x2, y2))
                 funde.sort(reverse=True, key=lambda f: f[0])
 
                 behalten = []
