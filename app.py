@@ -257,22 +257,49 @@ def _eigenes_modell_auswerten(data: bytes, crops_dir, prefix: str) -> Dict:
             f.write(data); tmp = f.name
         try:
             cap = cv2.VideoCapture(tmp)
-            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-            schritt = max(1, total // (CAT_FRAMES + 1)) if total > 0 else 8
-            geprueft, i = 0, 0
-            while geprueft < CAT_FRAMES:
+            bilder = []
+            while len(bilder) < 40:
                 ok, fr = cap.read()
                 if not ok or fr is None:
                     break
-                if i % schritt == 0 and i > 0:
-                    geprueft += 1
-                    for klasse, name in namen.items():
-                        for conf, *_ in _cat_detector.detect_in_image(
-                                fr, want_class=klasse):
-                            je_klasse[name] = max(je_klasse.get(name, 0.0), conf)
-                i += 1
+                bilder.append(fr)
             cap.release()
-            ergebnis["frames_checked"] = geprueft
+            if not bilder:
+                ergebnis["error"] = "Clip nicht lesbar"
+                return ergebnis
+
+            # Welche Bilder prüfen? Auf der CPU kostet jedes mehrere
+            # Sekunden, es können also nicht alle sein. Eine gleichmäßige
+            # Stichprobe verfehlt aber eine Katze, die nur kurz durchs Bild
+            # läuft. Deshalb zuerst dorthin schauen, wo sich überhaupt etwas
+            # bewegt – das kostet nur Sekundenbruchteile – und den Rest mit
+            # gleichmäßigen Proben auffüllen, damit auch ein still sitzendes
+            # Tier gefunden wird.
+            auswahl: List[int] = []
+            if _cat_motion is not None:
+                try:
+                    bewegt = _cat_motion.analyze_video(data)
+                    for st in bewegt.get("stellen", [])[:3]:
+                        nr = min(st["bild"], len(bilder) - 1)
+                        if nr not in auswahl:
+                            auswahl.append(nr)
+                except Exception as exc:
+                    log.debug("Bewegungsvorauswahl übersprungen: %s", exc)
+
+            schritt = max(1, len(bilder) // (CAT_FRAMES + 1))
+            for k in range(1, CAT_FRAMES + 1):
+                nr = min(len(bilder) - 1, k * schritt)
+                if nr not in auswahl:
+                    auswahl.append(nr)
+            auswahl = sorted(auswahl)[:CAT_FRAMES + 2]
+
+            for nr in auswahl:
+                for klasse, name in namen.items():
+                    for conf, *_ in _cat_detector.detect_in_image(
+                            bilder[nr], want_class=klasse):
+                        je_klasse[name] = max(je_klasse.get(name, 0.0), conf)
+            ergebnis["frames_checked"] = len(auswahl)
+            ergebnis["bilder_im_clip"] = len(bilder)
         finally:
             try:
                 os.unlink(tmp)
@@ -2165,9 +2192,19 @@ async def api_cats_rescan(alle: bool = False):
     if alle and _cat_store is not None:
         _cat_store.clear()
         log.info("Erkennungsergebnisse verworfen, Bestand wird neu untersucht.")
-    n = await analyze_new_clips(max_clips=25)
-    return JSONResponse({"ok": True, "analysiert": n,
-                         "hinweis": "Der Rest folgt im laufenden Takt."})
+
+    # Nicht auf das Ergebnis warten: Mit eigenem Modell dauert ein Clip
+    # mehrere Sekunden, 25 davon also Minuten – der Aufruf liefe in eine
+    # Zeitüberschreitung. Die Analyseschleife arbeitet den Bestand ab.
+    offen = sum(1 for v in _video_cache
+                if _cat_store is not None and _cat_store.get(v.get("_clip_id")) is None)
+    asyncio.create_task(analyze_new_clips(max_clips=25))
+    return JSONResponse({
+        "ok": True,
+        "offen": offen,
+        "hinweis": "Läuft im Hintergrund weiter. Fortschritt unter "
+                   "/api/diag bei 'analysiert'.",
+    })
 
 
 @app.get("/api/videos/delete-status")
