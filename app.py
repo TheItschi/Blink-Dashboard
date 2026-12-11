@@ -181,6 +181,11 @@ _melder       = None
 # eigenen Modell knapp eine halbe Minute.
 _analyse = {"laeuft": False, "clip": "", "fertig": 0, "offen": 0,
             "seit": 0.0, "zuletzt": ""}
+# Nur ein Durchlauf zur Zeit. Sonst laufen die reguläre Schleife und ein
+# von Hand angestoßener Rescan nebeneinander, greifen auf dieselbe Sperre
+# für die Auswertung zu und warten abwechselnd aufeinander – die Zeit je
+# Clip verdoppelt sich, ohne dass mehr geschafft wird.
+_analyse_lock = asyncio.Lock()
 _cat_lock     = asyncio.Lock()   # Auswertung serialisieren (CPU-gebunden)
 
 
@@ -883,7 +888,15 @@ async def analyze_new_clips(max_clips: int = None) -> int:
         return 0
     if max_clips is None:
         max_clips = CAT_BATCH_SIZE
+    if _analyse_lock.locked():
+        # Es läuft schon einer – der nimmt die offenen Clips ohnehin mit.
+        return 0
 
+    async with _analyse_lock:
+        return await _analyse_durchlauf(max_clips)
+
+
+async def _analyse_durchlauf(max_clips: int) -> int:
     # Was steht überhaupt an?
     pending = [
         v for v in _video_cache
@@ -928,7 +941,8 @@ async def analyze_new_clips(max_clips: int = None) -> int:
             result["created_at"] = v.get("_ts_display", "")
             _analyse.update({"clip": f"{camera} {v.get('_ts_display','')}",
                              "fertig": analyzed + 1,
-                             "zuletzt": time.strftime("%H:%M:%S")})
+                             "zuletzt": time.strftime("%H:%M:%S"),
+                             "letzte_bilder": result.get("frames_checked", 0)})
             _cat_store.put(clip_id, result)
             analyzed += 1
 
