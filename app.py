@@ -413,8 +413,11 @@ def _eigenes_modell_auswerten(data: bytes, crops_dir, prefix: str) -> Dict:
                               else n for n in sorted(set(meiste), key=meiste.index)]
     if je_klasse:
         ergebnis["je_klasse"] = {k: round(v, 3) for k, v in je_klasse.items()}
+        # Die Zuversicht bezieht sich auf die gezählten Tiere, nicht auf
+        # einen mitgefundenen Menschen.
         ergebnis["confidence"] = round(
-            max([je_klasse[n] for n in katzen], default=0.0), 3)
+            max([je_klasse[n] for n in set(meiste) if n in je_klasse],
+                default=0.0), 3)
     if "Mensch" in je_klasse:
         ergebnis["personen"] = 1
     return ergebnis
@@ -974,7 +977,19 @@ async def _analyse_durchlauf(max_clips: int) -> int:
                             log.warning("Meldung nicht zugestellt: %s",
                                         antwort.get("grund"))
         except Exception as exc:
-            log.warning("Analyse von Clip %s fehlgeschlagen: %s", clip_id, exc)
+            log.warning("Analyse von Clip %s fehlgeschlagen: %s", clip_id, exc,
+                        exc_info=True)
+            # Als gescheitert vermerken, sonst versucht es die Schleife
+            # endlos erneut: Ein Fehler, der alle Clips mit Fund betrifft,
+            # legt dann den ganzen Durchlauf lahm, ohne dass es auffällt.
+            try:
+                _cat_store.put(clip_id, {
+                    "cats": 0, "confidence": 0.0, "camera": camera,
+                    "created_at": v.get("_ts_display", ""),
+                    "error": str(exc)[:200],
+                })
+            except Exception:
+                pass
 
     _analyse["laeuft"] = False
     _analyse["offen"] = max(0, len(pending) - analyzed)
@@ -1659,7 +1674,8 @@ async def api_diag():
         cam = v.get("device_name", "?")
         tag = (v.get("_ts_display") or "")[:10]
         e = per_cam.setdefault(cam, {"clips_gesamt": 0, "heute": 0,
-                                     "analysiert": 0, "mit_katze": 0, "offen": 0})
+                                     "analysiert": 0, "mit_katze": 0,
+                                     "fehlgeschlagen": 0, "offen": 0})
         e["clips_gesamt"] += 1
         if tag == heute:
             e["heute"] += 1
@@ -1668,7 +1684,9 @@ async def api_diag():
             e["offen"] += 1
         else:
             e["analysiert"] += 1
-            if det.get("cats", 0) > 0:
+            if det.get("error"):
+                e["fehlgeschlagen"] += 1
+            elif det.get("cats", 0) > 0:
                 e["mit_katze"] += 1
 
     # Die zehn jüngsten Clips im Klartext – direkt mit der App vergleichbar
