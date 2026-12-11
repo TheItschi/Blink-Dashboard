@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, List, Dict
@@ -175,6 +176,11 @@ _vlm_job      = {"laeuft": False, "fertig": 0, "gesamt": 0, "fehler": 0, "meldun
 _cat_store    = None
 _cat_notifier = None
 _melder       = None
+# Fortschritt der laufenden Analyse. Ohne sichtbaren Fortschritt entsteht
+# leicht der Eindruck, es ginge nichts weiter – ein Clip braucht mit dem
+# eigenen Modell knapp eine halbe Minute.
+_analyse = {"laeuft": False, "clip": "", "fertig": 0, "offen": 0,
+            "seit": 0.0, "zuletzt": ""}
 _cat_lock     = asyncio.Lock()   # Auswertung serialisieren (CPU-gebunden)
 
 
@@ -884,8 +890,11 @@ async def analyze_new_clips(max_clips: int = None) -> int:
         and (not CAT_CAMERAS or v.get("device_name") in CAT_CAMERAS)
     ]
     if not pending:
+        _analyse.update({"laeuft": False, "offen": 0})
         return 0
 
+    _analyse.update({"laeuft": True, "fertig": 0, "offen": len(pending),
+                     "seit": time.time()})
     analyzed = 0
     for v in pending:
         if analyzed >= max_clips:
@@ -915,6 +924,9 @@ async def analyze_new_clips(max_clips: int = None) -> int:
 
             result["camera"] = camera
             result["created_at"] = v.get("_ts_display", "")
+            _analyse.update({"clip": f"{camera} {v.get('_ts_display','')}",
+                             "fertig": analyzed + 1,
+                             "zuletzt": time.strftime("%H:%M:%S")})
             _cat_store.put(clip_id, result)
             analyzed += 1
 
@@ -948,6 +960,8 @@ async def analyze_new_clips(max_clips: int = None) -> int:
         except Exception as exc:
             log.warning("Analyse von Clip %s fehlgeschlagen: %s", clip_id, exc)
 
+    _analyse["laeuft"] = False
+    _analyse["offen"] = max(0, len(pending) - analyzed)
     if analyzed:
         remaining = len(pending) - analyzed
         if remaining > 0:
@@ -1695,7 +1709,15 @@ async def api_diag():
     except Exception as exc:
         roh = {"fehler": str(exc)}
 
+    dauer = time.time() - _analyse["seit"] if _analyse.get("seit") else 0
+    je_clip = (dauer / _analyse["fertig"]) if _analyse.get("fertig") else 0
+    noch = _analyse["offen"] - _analyse["fertig"]
     return JSONResponse({
+        "analyse": {
+            **{k: v for k, v in _analyse.items() if k != "seit"},
+            "sekunden_je_clip": round(je_clip, 1) if je_clip else None,
+            "restzeit_minuten": round(noch * je_clip / 60) if (je_clip and noch > 0) else 0,
+        },
         "zeitzone": str(DISPLAY_TZ) if DISPLAY_TZ else "Systemzeit",
         "clips_im_cache": len(_video_cache),
         "sync_module": syncs,

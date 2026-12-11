@@ -547,7 +547,13 @@
         <span class="count">{{ by_camera[cam]|length }}</span>
         <div class="divider"></div>
       </div>
-      <div class="grid">
+      <div id="analyse-lauf" style="display:none;margin:0 0 .9rem;padding:.55rem .8rem;
+       background:rgba(88,166,255,.1);border:1px solid rgba(88,166,255,.3);
+       border-radius:8px;font-size:.85rem;color:#9aa1ad">
+    <span id="analyse-text"></span>
+  </div>
+
+  <div class="grid">
         {% for v in by_camera[cam] %}
         {% set idx = loop.index0 %}
         <div class="card" onclick="openModal('{{ v._proxy_url }}', '{{ v.device_name }}', '{{ v._ts_display }}', '{{ v._download_url }}')">
@@ -918,6 +924,37 @@
   }
 
   refreshCameraStatus();
+
+  // Fortschritt der Katzenerkennung: Ein Clip braucht mit dem eigenen
+  // Modell knapp eine halbe Minute. Ohne Anzeige entsteht der Eindruck,
+  // es gehe nichts weiter – und man stößt unnötig einen neuen Lauf an.
+  async function analyseStand() {
+    try {
+      const r = await fetch('/api/diag');
+      if (!r.ok) return;
+      const a = (await r.json()).analyse || {};
+      const feld = document.getElementById('analyse-lauf');
+      const text = document.getElementById('analyse-text');
+      if (!feld || !text) return;
+      const offen = (a.offen || 0) - (a.fertig || 0);
+      if (a.laeuft && offen >= 0) {
+        text.textContent =
+          `Katzenerkennung läuft: ${a.fertig||0} von ${a.offen||0} untersucht` +
+          (a.sekunden_je_clip ? `, ${a.sekunden_je_clip}s je Clip` : '') +
+          (a.restzeit_minuten ? `, noch etwa ${a.restzeit_minuten} Min.` : '') +
+          (a.clip ? ` – gerade: ${a.clip}` : '');
+        feld.style.display = 'block';
+      } else if (offen > 0) {
+        text.textContent = `Katzenerkennung: ${offen} Clips offen, ` +
+          `wird im Takt nachgeholt.`;
+        feld.style.display = 'block';
+      } else {
+        feld.style.display = 'none';
+      }
+    } catch (e) { /* stillschweigend */ }
+  }
+  analyseStand();
+  setInterval(analyseStand, 10000);
 
   // ── Vereinheitlichter Poll-Zyklus (POLL_INTERVAL_SECONDS) ──
   // Steuert gleichzeitig: Countdown-Anzeige, Arm-/Bewegungsstatus-Sync
