@@ -447,7 +447,10 @@ class DomoticzNotifier:
 class DetectionStore:
     """Hält die Analyseergebnisse, damit kein Clip zweimal untersucht wird."""
 
-    def __init__(self, path: Path, keep: int = 500):
+    # Reichlich bemessen: Ein Eintrag kostet gut 200 Byte, und ein Clip,
+    # der aus dem Speicher fällt, während er im Manifest noch steht, wird
+    # erneut untersucht und erneut gemeldet.
+    def __init__(self, path: Path, keep: int = 3000):
         self.path = Path(path)
         self.keep = keep
         self._data: Dict[str, Dict] = {}
@@ -461,11 +464,37 @@ class DetectionStore:
                 log.warning("Erkennungs-Speicher nicht lesbar: %s", exc)
                 self._data = {}
 
+    def _kuerzen(self) -> None:
+        """
+        Den Speicher auf self.keep Einträge bringen.
+
+        Entfernt wird nach Reihenfolge des Eintragens, nicht nach der
+        Kennung: Blinks Clip-Kennungen sehen aus wie Zahlen, steigen aber
+        nicht mit der Zeit an. Wer nach ihnen sortiert, wirft immer
+        dieselben niedrigen Kennungen weg – auch die gerade erst
+        geschriebene, die dann beim nächsten Durchlauf erneut untersucht
+        wird, gespeichert wird, verworfen wird. Ein Clip kam so nie zur
+        Ruhe und wurde bei jedem Durchlauf neu gemeldet.
+
+        Von Hand gefällte Urteile bleiben in jedem Fall erhalten; die sind
+        nicht wiederherstellbar.
+        """
+        zuviel = len(self._data) - self.keep
+        if zuviel <= 0:
+            return
+        for kennung in list(self._data):
+            if zuviel <= 0:
+                break
+            eintrag = self._data[kennung]
+            if isinstance(eintrag, dict) and (eintrag.get("urteil")
+                                              or eintrag.get("ins_training")):
+                continue
+            self._data.pop(kennung, None)
+            zuviel -= 1
+
     def _save(self) -> None:
         try:
-            if len(self._data) > self.keep:
-                for k in sorted(self._data)[:len(self._data) - self.keep]:
-                    self._data.pop(k, None)
+            self._kuerzen()
             sicher_schreiben(self.path, json.dumps(self._data, indent=1))
         except Exception as exc:
             log.warning("Erkennungs-Speicher nicht schreibbar: %s", exc)
@@ -482,6 +511,9 @@ class DetectionStore:
         for feld in ("urteil", "ins_training"):
             if isinstance(alt, dict) and alt.get(feld) and feld not in result:
                 result[feld] = alt[feld]
+        # Neu schreiben heißt ans Ende: So trifft das Kürzen oben die
+        # Einträge, die am längsten nicht mehr angefasst wurden.
+        self._data.pop(str(clip_id), None)
         self._data[str(clip_id)] = result
         self._save()
 
