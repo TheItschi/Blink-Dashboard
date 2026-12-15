@@ -6,6 +6,12 @@ Telegram und ntfy sind kostenlos, WhatsApp läuft über ein selbst
 betriebenes Gateway. Alle sind nur HTTP-Aufrufe, deshalb liegen sie hier
 nebeneinander und werden über eine Einstellung gewählt.
 
+Es dürfen auch mehrere zugleich sein ("waha+telegram"). Gedacht ist das
+für Wege, die gelegentlich aussetzen: WhatsApp über ein ferngesteuertes
+Browserfenster ist naturgemäß wackliger als eine richtige API, und dann
+ist eine zweite Nachricht auf einem anderen Weg mehr wert als eine, die
+gar nicht ankommt.
+
 Wichtiger als der Kanal ist die Sperrzeit: Eine Katze, die über die
 Terrasse läuft, löst drei bis fünf Clips aus, und beide Kameras sehen
 sie. Ohne Sperre käme je Besuch ein halbes Dutzend Nachrichten.
@@ -35,18 +41,41 @@ class Melder:
     erste gerade erst dran war.
     """
 
+    #: Gleichbedeutende Schreibweisen, damit niemand raten muss.
+    GLEICH = {"whatsapp": "waha", "telegramm": "telegram"}
+
     def __init__(self, weg: str = "", sperre_minuten: int = 10,
                  zustand: Optional[Path] = None, **kanal):
         self.weg = (weg or "").strip().lower()
+        self.wege = self._wege_lesen(self.weg)
         self.sperre = max(0, sperre_minuten) * 60
         self.kanal = kanal
         self._zustand_datei = Path(zustand) if zustand else None
         self._zuletzt: Dict[str, float] = {}
         self._laden()
 
+    @classmethod
+    def _wege_lesen(cls, text: str) -> List[str]:
+        """
+        Zerlegt die Einstellung in einzelne Wege. Erlaubt ist alles, was
+        sich als Trennzeichen anbietet – Komma, Plus, Semikolon, Leerraum –
+        weil sonst sicher die eine Schreibweise gewählt wird, die nicht
+        unterstützt ist.
+        """
+        roh = (text or "").replace("+", ",").replace(";", ",").replace(" ", ",")
+        wege: List[str] = []
+        for stueck in roh.split(","):
+            name = stueck.strip().lower()
+            if not name or name == "aus":
+                continue
+            name = cls.GLEICH.get(name, name)
+            if name not in wege:        # Doppelte stillschweigend zusammenfassen
+                wege.append(name)
+        return wege
+
     @property
     def aktiv(self) -> bool:
-        return bool(self.weg) and self.weg != "aus"
+        return bool(self.wege)
 
     # ---- Sperrzeit -------------------------------------------------------
     def _laden(self) -> None:
@@ -91,23 +120,43 @@ class Melder:
         if self.gesperrt(welche):
             return {"gesendet": False, "grund": "Sperrzeit läuft noch"}
 
-        try:
-            if self.weg == "telegram":
-                self._telegram(text, bild)
-            elif self.weg == "ntfy":
-                self._ntfy(text, bild)
-            elif self.weg in ("waha", "whatsapp"):
-                self._waha(text, bild)
-            elif self.weg == "threema":
-                self._threema(text)
-            else:
-                return {"gesendet": False, "grund": f"Weg '{self.weg}' unbekannt"}
-        except Exception as exc:
-            log.warning("Meldung über %s fehlgeschlagen: %s", self.weg, exc)
-            return {"gesendet": False, "grund": str(exc)}
+        # Jeder Weg für sich: Ein Ausfall darf die übrigen nicht aufhalten.
+        ergebnis: Dict[str, str] = {}
+        for weg in self.wege:
+            try:
+                self._einen_weg(weg, text, bild)
+                ergebnis[weg] = "ok"
+            except Exception as exc:
+                ergebnis[weg] = str(exc)
+                log.warning("Meldung über %s fehlgeschlagen: %s", weg, exc)
 
+        erfolg = [w for w, stand in ergebnis.items() if stand == "ok"]
+        fehler = [f"{w}: {stand}" for w, stand in ergebnis.items()
+                  if stand != "ok"]
+
+        if not erfolg:
+            return {"gesendet": False, "grund": "; ".join(fehler),
+                    "wege": ergebnis}
+
+        # Die Sperre gilt für den Besuch, nicht für den einzelnen Weg:
+        # Hat eine Nachricht ihr Ziel erreicht, ist die Katze gemeldet.
         self._vermerken(welche)
-        return {"gesendet": True, "weg": self.weg}
+        antwort = {"gesendet": True, "weg": ", ".join(erfolg), "wege": ergebnis}
+        if fehler:
+            antwort["grund"] = "; ".join(fehler)   # Teilausfall sichtbar halten
+        return antwort
+
+    def _einen_weg(self, weg: str, text: str, bild: Optional[Path]) -> None:
+        if weg == "telegram":
+            self._telegram(text, bild)
+        elif weg == "ntfy":
+            self._ntfy(text, bild)
+        elif weg == "waha":
+            self._waha(text, bild)
+        elif weg == "threema":
+            self._threema(text)          # Bilder bräuchten Verschlüsselung
+        else:
+            raise ValueError(f"Weg '{weg}' unbekannt")
 
     # ---- Die einzelnen Wege ---------------------------------------------
     def _post(self, url: str, daten: bytes, kopf: Dict[str, str],

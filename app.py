@@ -246,7 +246,7 @@ def _init_cat_detection() -> None:
         )
         if _melder.aktiv:
             log.info("Meldungen über %s, Sperrzeit %d Minuten.",
-                     MELDE_WEG, MELDE_SPERRE_MIN)
+                     " und ".join(_melder.wege), MELDE_SPERRE_MIN)
         from training import Trainingsdaten
         globals()["_training"] = Trainingsdaten(DATA_DIR / "training")
         _cat_store    = DetectionStore(DATA_DIR / "cat_detections.json")
@@ -1026,7 +1026,14 @@ async def _analyse_durchlauf(max_clips: int) -> int:
                             _melder.melden, text, welche,
                             bild if (MELDE_MIT_BILD and bild.exists()) else None)
                         if antwort.get("gesendet"):
-                            log.info("Gemeldet: %s", text.replace("\n", " – "))
+                            log.info("Gemeldet über %s: %s",
+                                     antwort.get("weg", "?"),
+                                     text.replace("\n", " – "))
+                            if antwort.get("grund"):
+                                # Ein Weg hat geklappt, ein anderer nicht –
+                                # das soll nicht untergehen.
+                                log.warning("Dabei fehlgeschlagen: %s",
+                                            antwort["grund"])
                         elif antwort.get("grund") != "Sperrzeit läuft noch":
                             log.warning("Meldung nicht zugestellt: %s",
                                         antwort.get("grund"))
@@ -2600,7 +2607,7 @@ async def api_melden_probe():
             _melder.melden, "Probemeldung vom Blink-Dashboard", [], bild)
     finally:
         _melder.sperre = sperre
-    return JSONResponse({**antwort, "weg": MELDE_WEG,
+    return JSONResponse({**antwort, "eingestellt": MELDE_WEG,
                          "mit_bild": bild is not None})
 
 
