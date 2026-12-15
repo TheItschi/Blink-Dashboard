@@ -96,7 +96,10 @@ _thumb_cache: Dict[str, bytes] = {}   # camera_name -> JPEG bytes
 # ──────────────────────────────────────────────
 #  Zentrale Poll-Konfiguration
 # ──────────────────────────────────────────────
-POLL_INTERVAL_SECONDS = 60  # Einheitliches Intervall für Clip-Sync, Arm-/Motion-Status (Back- & Frontend)
+# Einheitliches Intervall für Clip-Sync, Arm-/Motion-Status (Back- & Frontend).
+# Kürzer heißt: Eine Katze wird früher bemerkt, aber das Sync Module wird
+# häufiger abgefragt. Unter 15 Sekunden wird nicht gegangen.
+POLL_INTERVAL_SECONDS = max(15, int(os.environ.get("POLL_INTERVAL_SECONDS", "60")))
 CACHE_TTL_SECONDS = POLL_INTERVAL_SECONDS  # Video-Cache-TTL an Poll-Intervall angeglichen
 THUMB_CACHE_SECONDS = 300  # Auffrisch-Intervall für das gespeicherte Fallback-Thumbnail
 THUMB_CACHE_DIR = THUMB_CACHE_DIR_DEFAULT
@@ -152,8 +155,9 @@ VLM_MODELL = os.environ.get("VLM_MODELL",
                             "unsloth/gemma-4-26B-A4B-it-GGUF:MXFP4_MOE")
 CAT_SAVE_CROPS     = os.environ.get("CAT_SAVE_CROPS", "1").strip() not in ("0", "false", "no")
 CAT_CAMERAS        = [c.strip() for c in os.environ.get("CAT_CAMERAS", "").split(",") if c.strip()]
-# Takt der Analyse-Schleife; bewusst getrennt vom Video-Poll, damit dessen
-# 60-Sekunden-Rhythmus (den das Frontend herunterzählt) stabil bleibt.
+# Rückfalltakt der Analyse-Schleife. Im Regelfall weckt der Video-Poll sie
+# direkt, sobald er neue Clips gefunden hat; dieser Wert greift nur, wenn
+# dabei nichts anfiel.
 CAT_INTERVAL_SECONDS = int(os.environ.get("CAT_INTERVAL_SECONDS", "30"))
 # Clips je Durchlauf – begrenzt die Last auf dem Sync Module
 CAT_BATCH_SIZE       = int(os.environ.get("CAT_BATCH_SIZE", "10"))
@@ -197,6 +201,9 @@ _analyse = {"laeuft": False, "clip": "", "fertig": 0, "offen": 0,
 # Clip verdoppelt sich, ohne dass mehr geschafft wird.
 _analyse_lock = asyncio.Lock()
 _cat_lock     = asyncio.Lock()   # Auswertung serialisieren (CPU-gebunden)
+# Der Video-Poll weckt damit die Analyse-Schleife, sobald er neue Clips
+# mitgebracht hat – siehe _cat_analysis_loop().
+_neue_clips   = asyncio.Event()
 
 
 def _init_cat_detection() -> None:
@@ -914,6 +921,18 @@ async def _fetch_clip_bytes(sync_module, item) -> Optional[bytes]:
     return await response.read()
 
 
+def _offene_clips() -> bool:
+    """Steht mindestens ein Clip zur Untersuchung an?"""
+    if _cat_store is None:
+        return False
+    return any(
+        v.get("_clip_id") is not None
+        and not _cat_store.has(v["_clip_id"])
+        and (not CAT_CAMERAS or v.get("device_name") in CAT_CAMERAS)
+        for v in _video_cache
+    )
+
+
 async def analyze_new_clips(max_clips: int = None) -> int:
     """
     Untersucht noch nicht analysierte Clips auf Katzen und meldet Funde
@@ -1042,17 +1061,33 @@ async def _analyse_durchlauf(max_clips: int) -> int:
 async def _cat_analysis_loop():
     """
     Untersucht neue Clips auf Katzen – in einer eigenen Schleife, damit die
-    Dauer der Analyse den 60-Sekunden-Takt des Video-Polls nicht verschiebt
-    (das Frontend zählt diesen Takt herunter).
+    Dauer der Analyse den Takt des Video-Polls nicht verschiebt (das Frontend
+    zählt diesen Takt herunter).
+
+    Geweckt wird sie vom Video-Poll, sobald der neue Clips mitgebracht hat.
+    Das spart die Wartezeit, die ein eigener Takt zwangsläufig kostet: Die
+    Information ist ja schon da. Der Takt bleibt als Rückfallebene bestehen.
     """
     await asyncio.sleep(15)   # ersten Video-Poll abwarten
     while True:
+        # Vor dem Durchlauf löschen: Was währenddessen eintrifft, setzt das
+        # Signal erneut und geht damit nicht verloren.
+        _neue_clips.clear()
         try:
             if _cat_detector is not None and is_logged_in():
                 await analyze_new_clips()
         except Exception as exc:
             log.warning("Katzenerkennung fehlgeschlagen: %s", exc)
-        await asyncio.sleep(CAT_INTERVAL_SECONDS)
+
+        # Rückstand? Dann gleich weiter, statt eine Runde zu warten.
+        if _cat_detector is not None and _offene_clips():
+            await asyncio.sleep(2)
+            continue
+
+        try:
+            await asyncio.wait_for(_neue_clips.wait(), timeout=CAT_INTERVAL_SECONDS)
+        except asyncio.TimeoutError:
+            pass
 
 
 async def _background_poll_loop():
@@ -1075,6 +1110,10 @@ async def _background_poll_loop():
                 _last_refresh = None  # Cache invalidieren, erzwingt echten Refresh
                 count = len(await fetch_videos())
                 log.info("Hintergrund-Refresh: %d Videos.", count)
+                # Analyse-Schleife sofort wecken, statt sie auf ihren
+                # eigenen Takt warten zu lassen.
+                if _cat_detector is not None and _offene_clips():
+                    _neue_clips.set()
         except Exception as exc:
             log.warning("Hintergrund-Refresh fehlgeschlagen: %s", exc)
             await handle_possible_auth_error(exc)
