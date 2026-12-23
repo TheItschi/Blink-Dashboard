@@ -101,6 +101,12 @@ _thumb_cache: Dict[str, bytes] = {}   # camera_name -> JPEG bytes
 # häufiger abgefragt. Unter 15 Sekunden wird nicht gegangen.
 POLL_INTERVAL_SECONDS = max(15, int(os.environ.get("POLL_INTERVAL_SECONDS", "60")))
 CACHE_TTL_SECONDS = POLL_INTERVAL_SECONDS  # Video-Cache-TTL an Poll-Intervall angeglichen
+
+# Takt, in dem sich die Seite im Browser neu holt. Bewusst getrennt vom
+# Poll oben: Die Erkennung soll früh von einem neuen Clip erfahren, die
+# Anzeige muss deshalb nicht häufiger zappeln.
+ANZEIGE_INTERVAL_SECONDS = max(10, int(os.environ.get(
+    "ANZEIGE_INTERVAL_SECONDS", "60")))
 THUMB_CACHE_SECONDS = 300  # Auffrisch-Intervall für das gespeicherte Fallback-Thumbnail
 THUMB_CACHE_DIR = THUMB_CACHE_DIR_DEFAULT
 
@@ -1256,7 +1262,7 @@ async def dashboard(request: Request, days: int = 30):
             "by_camera": by_camera,
             "days":      days,
             "total":     len(videos),
-            "poll_interval": POLL_INTERVAL_SECONDS,
+            "poll_interval": ANZEIGE_INTERVAL_SECONDS,
             "last_refresh_epoch": _last_refresh.timestamp() if _last_refresh else None,
         },
     )
